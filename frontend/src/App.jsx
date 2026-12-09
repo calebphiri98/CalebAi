@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {lazy,Suspense} from "react";
 const Markdown = lazy(()=>import("./Markdown.jsx"));
+const AdminDashboard=lazy(()=>import("./AdminDashboard.jsx"));
 import AccountSettings from "./AccountSettings.jsx";
 import AuthScreen from "./AuthScreen.jsx";
 import { request, streamChat, setSession, resetGuest } from "./api.js";
@@ -23,6 +24,7 @@ import {
   TrashIcon,
 } from "./icons.jsx";
 import "./App.css";
+import "./AdminDashboard.css";
 
 const SpeechRecognition =
   window.SpeechRecognition || window.webkitSpeechRecognition;
@@ -244,6 +246,8 @@ const getInitialTheme = () => {
 
 function App() {
   const [account,setAccount]=useState(null);
+  const [showAdmin,setShowAdmin]=useState(false);
+  const [announcement,setAnnouncement]=useState('');
   const [remaining,setRemaining]=useState(null);
   const [authMode,setAuthMode]=useState(null);
   const [authError,setAuthError]=useState('');
@@ -400,6 +404,17 @@ function App() {
     }
   }, [messages, status, loading]);
 
+  useEffect(()=>{
+    if(sharedToken||oauthPending)return;
+    let alive=true;
+    const refresh=()=>{if(document.visibilityState!=='visible')return;
+      request('/activity/heartbeat',{method:'POST'}).catch(()=>{});
+      request('/activity/announcement').then(d=>{if(alive)setAnnouncement(d.message);}).catch(()=>{});
+    };
+    refresh();const timer=setInterval(refresh,90000);document.addEventListener('visibilitychange',refresh);
+    return()=>{alive=false;clearInterval(timer);document.removeEventListener('visibilitychange',refresh);};
+  },[sharedToken,oauthPending,identityVersion]);
+  useEffect(()=>{if(account?.role!=='admin')setShowAdmin(false);},[account]);
   // The composer has a fixed height; long drafts scroll inside the textarea.
   useEffect(() => {
     if (account || sharedToken || oauthPending) return;
@@ -1138,6 +1153,7 @@ function App() {
           </div>
 
           <div className="header-actions">
+            {account?.role==='admin' && <button className="header-button" disabled={loading} onClick={()=>setShowAdmin(true)}>Admin</button>}
             {activeId && <button className="header-button" disabled={loading} onClick={shareChat}>Share</button>}
             <button className="header-button" disabled={loading} onClick={()=>account?setShowSettings(true):setAuthMode('login')}>{account?'Account':'Log in'}</button>
             <button className="header-button" onClick={() => setShowMemory(true)}>
@@ -1153,6 +1169,7 @@ function App() {
             </button>
           </div>
         </header>
+        {announcement&&<div className="caleb-announcement" role="status">{announcement}</div>}
 
         <main className="messages" ref={messagesRef} onScroll={handleScroll}>
           <div className="thread">
@@ -1422,6 +1439,7 @@ function App() {
           </div>
         </div>
 
+        {showAdmin&&account?.role==='admin'&&<Suspense fallback={<div className="auth-overlay">Loading administration…</div>}><AdminDashboard onClose={()=>setShowAdmin(false)}/></Suspense>}
         {authMode && <AuthScreen mode={authMode} busy={authBusy} error={authError} exhausted={remaining===0} googleEnabled={googleEnabled} onSubmit={submitAuth} onGoogle={startGoogle} message={authMessage} emailEnabled={emailEnabled} onForgot={()=>{setAuthMode('forgot');setAuthError('');setAuthMessage('');}} onClose={()=>{setAuthMode(null);setAuthError('');setAuthMessage('');}} onSwitch={()=>{setAuthMode(authMode==='login'?'register':'login');setAuthError('');setAuthMessage('');}}/>}
         {showSettings&&account&&<AccountSettings account={account} emailEnabled={emailEnabled} onAccount={setAccount} onClose={()=>setShowSettings(false)} onSignOut={signOut} install={installApp} installHelp={installHelp}/>}
         {shareUrl&&<div className="auth-overlay"><div className="auth-card"><h2>Share conversation</h2><p>Anyone with the link can read the text snapshot. Attachments and memory are excluded.</p><input readOnly value={shareUrl} onFocus={e=>e.target.select()}/><button onClick={()=>navigator.clipboard.writeText(shareUrl).then(()=>showNotice('Link copied')).catch(()=>showNotice('Select and copy the link manually'))}>Copy link</button><button onClick={async()=>{try{await request(`/conversations/${activeId}/share`,{method:'DELETE'});setShareUrl('');showNotice('Shared links revoked');}catch(e){showNotice(e.message);}}}>Revoke all links for this chat</button><button onClick={()=>setShareUrl('')}>Close</button></div></div>}
