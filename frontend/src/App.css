@@ -1187,3 +1187,12 @@ button {
 .account-screen button:focus-visible {outline:2px solid var(--muted);outline-offset:3px;}
 @media(max-width:600px) { .account-overlay {padding:0;align-items:stretch;place-items:stretch;} .account-screen {width:100%;min-height:100dvh;max-height:100dvh;border:0;border-radius:0;padding: max(18px,env(safe-area-inset-top)) 24px max(18px,env(safe-area-inset-bottom));} .account-content {padding:24px 0;} }
 @media(prefers-reduced-motion:reduce) { .typing span {animation:none;} }
+
+/* Account and message editing, aligned to the existing theme. */
+.settings-card {width:min(100%,510px);max-height:calc(100dvh - 32px);overflow:auto;overscroll-behavior:contain;background:var(--bg);border:1px solid var(--border);border-radius:22px;padding:24px;color:var(--text);display:flex;flex-direction:column;gap:16px;}
+.settings-card header{display:flex;justify-content:space-between;align-items:center;gap:12px;}
+.settings-card h2,.settings-card h3,.settings-card p{margin:0;}.settings-card h2{font-size:23px;}.settings-card h3{font-size:15px;}.settings-kicker{font-size:10px;letter-spacing:.11em;color:var(--muted);}
+.settings-section,.settings-fields{display:flex;flex-direction:column;gap:12px;}.settings-section{border-top:1px solid var(--border);padding-top:16px;}.settings-muted{font-size:12px;line-height:1.5;color:var(--muted);overflow-wrap:anywhere;}
+.settings-secondary,.settings-card .account-primary{min-height:42px;border-radius:999px;padding:9px 15px;font-size:14px;cursor:pointer;}.settings-secondary{border:1px solid var(--border);color:var(--text);background:var(--sidebar);}.settings-message{color:var(--text);background:var(--soft);padding:12px;border-radius:12px;font-size:13px;overflow-wrap:anywhere;}.settings-card button:disabled{opacity:.5;cursor:not-allowed;}
+.message-editor{width:min(64vw,560px);display:flex;flex-direction:column;gap:8px;}.message-editor textarea{height:100px;resize:none;overflow:auto;font:inherit;color:var(--text);background:var(--bg);border:1px solid var(--border);border-radius:12px;padding:10px;}.message-editor>div{display:flex;justify-content:flex-end;gap:8px;}.message-editor button{background:var(--bg);border:1px solid var(--border);border-radius:999px;padding:8px 12px;color:var(--text);}.message-editor button:last-child{background:var(--accent);color:var(--accent-text);}.user-actions{justify-content:flex-end;}.install-app{margin-bottom:4px;width:100%;}
+@media(max-width:600px){.settings-card{padding:18px;border-radius:16px;}.message-editor{width:min(68vw,420px);}.settings-card input{font-size:16px;}}

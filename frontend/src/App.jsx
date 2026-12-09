@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import Markdown from "./Markdown.jsx";
+import {lazy,Suspense} from "react";
+const Markdown = lazy(()=>import("./Markdown.jsx"));
+import AccountSettings from "./AccountSettings.jsx";
 import AuthScreen from "./AuthScreen.jsx";
 import { request, streamChat, setSession, resetGuest } from "./api.js";
 import {
@@ -246,6 +248,15 @@ function App() {
   const [authMode,setAuthMode]=useState(null);
   const [authError,setAuthError]=useState('');
   const [authBusy,setAuthBusy]=useState(false);
+  const [authMessage,setAuthMessage]=useState('');
+  const [emailEnabled,setEmailEnabled]=useState(false);
+  const [showSettings,setShowSettings]=useState(false);
+  const [installPrompt,setInstallPrompt]=useState(null);
+  const [installHelp,setInstallHelp]=useState('');
+  const linkToken=useRef(null);
+  useEffect(()=>{const params=new URLSearchParams(location.hash.slice(1));const token=params.get('reset_password')||params.get('verify_email');if(token){linkToken.current=token;setAuthMode(params.has('reset_password')?'reset':'verify');history.replaceState(null,'',location.pathname+location.search);}},[]);
+  useEffect(()=>{const handler=e=>{e.preventDefault();setInstallPrompt(e);};window.addEventListener('beforeinstallprompt',handler);return()=>window.removeEventListener('beforeinstallprompt',handler);},[]);
+  const installApp=async()=>{if(installPrompt){try{await installPrompt.prompt();await installPrompt.userChoice;}catch{setInstallHelp('Use the browser menu to install Caleb AI.');}finally{setInstallPrompt(null);}}else{setInstallHelp('Use your browser menu → Install app, or on iPhone use Safari → Share → Add to Home Screen.');}};
   const [googleEnabled,setGoogleEnabled]=useState(false);
   const [shareUrl,setShareUrl]=useState('');
   const [shared,setShared]=useState(null);
@@ -256,9 +267,18 @@ function App() {
   const oauthStarted=useRef(false);
   const [oauthPending,setOauthPending]=useState(!!oauthCode.current);
   const finishLogin = data=>{setSession(data.token);setAccount(data.user);setRemaining(null);setAuthMode(null);setIdentityVersion(v=>v+1);};
-  const submitAuth=async e=>{e.preventDefault();setAuthBusy(true);setAuthError('');try{const data=await request('/auth/'+authMode,{method:'POST',body:JSON.stringify(Object.fromEntries(new FormData(e.currentTarget)))});finishLogin(data);}catch(err){setAuthError(err.message);}finally{setAuthBusy(false);}};
+  const submitAuth=async e=>{e.preventDefault();const form=Object.fromEntries(new FormData(e.currentTarget));setAuthBusy(true);setAuthError('');setAuthMessage('');try{
+    if(authMode==='reset'&&form.password!==form.confirm)throw Error('Passwords do not match.');
+    const mode=({forgot:'forgot-password',reset:'reset-password',verify:'verify-email'})[authMode]||authMode;
+    if(authMode==='reset'||authMode==='verify')form.token=linkToken.current;
+    const data=await request('/auth/'+mode,{method:'POST',body:JSON.stringify(form)});
+    if(authMode==='forgot'){setAuthMessage(data.message);return;}
+    if(authMode==='reset'){linkToken.current=null;setSession(null);resetGuest();setAccount(null);setIdentityVersion(v=>v+1);setAuthMode('login');setAuthMessage(data.message);return;}
+    if(authMode==='verify'){linkToken.current=null;setAuthMode(null);setIdentityVersion(v=>v+1);showNotice(data.message);return;}
+    finishLogin(data);if(authMode==='register'&&data.emailEnabled)showNotice(data.verificationSent?'Check your email to verify your account.':'Verification email could not be sent; retry in settings.');
+  }catch(err){setAuthError(err.message);}finally{setAuthBusy(false);}};
   const startGoogle=async()=>{try{const d=await request('/auth/google/start',{method:'POST'});location.assign(d.url);}catch(e){setAuthError(e.message);}};
-  const signOut=async()=>{try{await request('/auth/logout',{method:'POST'});setSession(null);resetGuest();setAccount(null);setRemaining(GUEST_LIMIT);setIdentityVersion(v=>v+1);}catch(e){showNotice(e.message);}};
+  const signOut=async()=>{try{await request('/auth/logout',{method:'POST'});setSession(null);resetGuest();setAccount(null);setShowSettings(false);setRemaining(GUEST_LIMIT);setIdentityVersion(v=>v+1);}catch(e){showNotice(e.message);}};
   const shareChat=async()=>{if(!account){setAuthMode('login');return;}if(!window.confirm("Create a public read-only link containing the chat text? Anyone with the link can read it."))return;try{const d=await request(`/conversations/${activeId}/share`,{method:'POST'});const url=new URL(location.pathname,location.origin);url.searchParams.set('share',d.token);setShareUrl(url.href);}catch(e){showNotice(e.message);}};
   useEffect(()=>{if(sharedToken){request('/shares/'+encodeURIComponent(sharedToken)).then(d=>setShared(d.conversation)).catch(e=>setSharedError(e.message));return;}const params=new URLSearchParams(location.search);const code=oauthCode.current;const error=params.get('auth_error');if(code||error){history.replaceState(null,'',location.pathname);if(error){setAuthMode('login');setAuthError(error);}if(code&&!oauthStarted.current){oauthStarted.current=true;request('/auth/google/exchange',{method:'POST',body:JSON.stringify({code})}).then(finishLogin).catch(e=>{setAuthMode('login');setAuthError(e.message);}).finally(()=>setOauthPending(false));}}},[]);
 
@@ -267,6 +287,8 @@ function App() {
   const [messages, setMessages] = useState([]);
   const [facts, setFacts] = useState([]);
   const [input, setInput] = useState("");
+  const [editId,setEditId]=useState(null);
+  const [editText,setEditText]=useState("");
   const [attachments, setAttachments] = useState([]);
   const [documents, setDocuments] = useState([]);
   const [dragging, setDragging] = useState(false);
@@ -346,7 +368,7 @@ function App() {
       try {
         let me;
         try{me=await request('/auth/me');}catch(e){if(e.status!==401)throw e;setSession(null);resetGuest();me=await request('/auth/me');}
-        setAccount(me.user);setRemaining(me.remaining);setGoogleEnabled(me.googleEnabled);
+        setAccount(me.user);setRemaining(me.remaining);setGoogleEnabled(me.googleEnabled);setEmailEnabled(me.emailEnabled);
         setActiveId(null);setMessages([]);
         const [list, memory] = await Promise.all([
           request("/conversations"),
@@ -610,13 +632,14 @@ function App() {
     setListening(false);
   };
 
-  const streamReply = async ({ text, images = [], documents = [], regenerate = false }) => {
+  const streamReply = async ({ text, images = [], documents = [], regenerate = false, editMessageId = null }) => {
     const controller = new AbortController();
     const stamp = Date.now();
     const draftId = `draft-${stamp}`;
     const localUserId = `local-${stamp}`;
     let conversationId = activeId;
     const messagesBeforeRegeneration = regenerate ? messages : null;
+    let receivedMeta=false;
     let pendingText="", flushTimer=null;
 
     abortRef.current = controller;
@@ -626,7 +649,7 @@ function App() {
     setStatus("");
 
     setMessages((previous) => {
-      const base = regenerate ? dropTrailingAi(previous) : previous;
+      const base = regenerate ? dropTrailingAi(previous).map(item=>item.id===editMessageId?{...item,text}:item) : previous;
       const added = [];
 
       if (!regenerate) {
@@ -673,6 +696,7 @@ function App() {
           conversationId,
           message: text,
           regenerate,
+          editMessageId,
           images: regenerate
             ? []
             : images.map(({ mimeType, data, thumb }) => ({ mimeType, data, thumb })),
@@ -683,6 +707,7 @@ function App() {
         signal: controller.signal,
         onEvent: (event) => {
           if (event.type === "meta") {
+            receivedMeta=true;
             conversationId = event.conversationId;
             setRemaining(event.remaining);
             setActiveId(event.conversationId);
@@ -706,6 +731,7 @@ function App() {
             showNotice(event.message);
           } else if (event.type === "done") {
             flushTokens();
+            if(event.replacementFailed&&messagesBeforeRegeneration){setMessages(messagesBeforeRegeneration);return;}
             setMessages((previous) =>
               event.message
                 ? previous.map((item) =>
@@ -718,6 +744,9 @@ function App() {
       });
     } catch (error) {
       flushTokens();
+      if(regenerate&&messagesBeforeRegeneration)setMessages(messagesBeforeRegeneration);
+      if(error.code=== "EMAIL_VERIFICATION_REQUIRED"){setShowSettings(true);if(!regenerate){setInput(text);setAttachments(images);setDocuments(documents);}}
+      if(!receivedMeta&&!regenerate){setMessages(prev=>prev.filter(item=>item.id!==localUserId&&item.id!==draftId));setInput(text);setAttachments(images);setDocuments(documents);}
       if(error.code === "LOGIN_REQUIRED"){setRemaining(0);setAuthError("");setAuthMode("login");if(!regenerate){setInput(text);setAttachments(images);setDocuments(documents);}setMessages(prev=>messagesBeforeRegeneration || prev.filter(item=>item.id!==localUserId&&item.id!==draftId));}
       if (error.name === "AbortError") {
         setMessages((previous) =>
@@ -799,6 +828,9 @@ function App() {
     streamReply({ text: "", regenerate: true });
   };
 
+  const latestUserId=[...messages].reverse().find(item=>item.role==='user')?.id;
+  useEffect(()=>{setEditId(null);setEditText('');},[activeId]);
+  const editLatest=async()=>{const text=editText.trim();if(!text||text.length>8000||loadingRef.current||editId!==latestUserId)return;if(!await maySendAsGuest()||loadingRef.current)return;const id=editId;setEditId(null);setEditText('');streamReply({text,regenerate:true,editMessageId:id});};
   const pickSuggestion = (text) => {
     setInput(text);
     textareaRef.current?.focus();
@@ -1015,7 +1047,7 @@ function App() {
 
   const canSend = !oauthPending && !loading && !processing && (input.trim() || attachments.length > 0 || documents.length > 0);
 
-  if(sharedToken)return <main className="shared-view"><a href={location.pathname}>Open Caleb AI</a><h1>{shared?.title||'Shared conversation'}</h1><p>Read-only text snapshot</p>{sharedError||(!shared?'Loading shared chat…':shared.messages.map((m,i)=><article key={i}><strong>{m.role==='ai'?'Caleb AI':'User'}</strong><Markdown text={m.text||''}/></article>))}</main>;
+  if(sharedToken)return <main className="shared-view"><a href={location.pathname}>Open Caleb AI</a><h1>{shared?.title||'Shared conversation'}</h1><p>Read-only text snapshot</p>{sharedError||(!shared?'Loading shared chat…':shared.messages.map((m,i)=><article key={i}><strong>{m.role==='ai'?'Caleb AI':'User'}</strong><Suspense fallback={<div className="stream-plain">{m.text}</div>}><Markdown text={m.text||''}/></Suspense></article>))}</main>;
   return (
     <div className="app">
       {sidebarOpen && (
@@ -1024,6 +1056,7 @@ function App() {
 
       <aside className={`sidebar ${sidebarOpen ? "open" : ""}`}>
         <div className="sidebar-top">
+          <button className="header-button install-app" onClick={installApp}>Install app</button>{installHelp&&<p className="settings-muted">{installHelp}</p>}
           <button className="new-chat" onClick={startNewChat}>
             <PlusIcon /> New chat
           </button>
@@ -1106,7 +1139,7 @@ function App() {
 
           <div className="header-actions">
             {activeId && <button className="header-button" disabled={loading} onClick={shareChat}>Share</button>}
-            <button className="header-button" disabled={loading} onClick={()=>account?signOut():setAuthMode('login')}>{account?'Sign out':'Log in'}</button>
+            <button className="header-button" disabled={loading} onClick={()=>account?setShowSettings(true):setAuthMode('login')}>{account?'Account':'Log in'}</button>
             <button className="header-button" onClick={() => setShowMemory(true)}>
               <MemoryIcon size={16} /> Memory ({facts.length})
             </button>
@@ -1152,7 +1185,7 @@ function App() {
                     <div className="message">
                       {item.role === "ai" ? (
                         item.text ? (
-                          streaming ? <div className="stream-plain">{item.text}</div> : <Markdown text={item.text} />
+                          streaming ? <div className="stream-plain">{item.text}</div> : <Suspense fallback={<div className="stream-plain">{item.text}</div>}><Markdown text={item.text}/></Suspense>
                         ) : (
                           <div className="typing">
                             <span></span>
@@ -1179,11 +1212,12 @@ function App() {
                             </div>
                           )}
 
-                          {item.text && <span className="plain-text">{item.text}</span>}
+                          {editId===item.id?<div className="message-editor"><textarea aria-label="Edit message" value={editText} maxLength={8000} onChange={e=>setEditText(e.target.value)}/><div><button onClick={()=>setEditId(null)}>Cancel</button><button disabled={!editText.trim()||loading} onClick={editLatest}>Save & resend</button></div></div>:item.text && <span className="plain-text">{item.text}</span>}
                         </>
                       )}
                     </div>
 
+                    {item.role==='user'&&item.id===latestUserId&&!item.local&&!loading&&editId!==item.id&&<div className="actions user-actions"><button title="Edit latest message" aria-label="Edit latest message" onClick={()=>{setEditId(item.id);setEditText(item.text||'');}}><PencilIcon/></button>{isLast&&<button title="Retry response" aria-label="Retry response" onClick={regenerate}><RefreshIcon/></button>}</div>}
                     {item.role === "ai" && item.sources && item.sources.length > 0 && (
                       <div className="sources">
                         {item.sources.map((source, sourceIndex) => (
@@ -1388,7 +1422,8 @@ function App() {
           </div>
         </div>
 
-        {authMode && <AuthScreen mode={authMode} busy={authBusy} error={authError} exhausted={remaining===0} googleEnabled={googleEnabled} onSubmit={submitAuth} onGoogle={startGoogle} onClose={()=>{setAuthMode(null);setAuthError('');}} onSwitch={()=>{setAuthMode(authMode==='register'?'login':'register');setAuthError('');}}/>}
+        {authMode && <AuthScreen mode={authMode} busy={authBusy} error={authError} exhausted={remaining===0} googleEnabled={googleEnabled} onSubmit={submitAuth} onGoogle={startGoogle} message={authMessage} emailEnabled={emailEnabled} onForgot={()=>{setAuthMode('forgot');setAuthError('');setAuthMessage('');}} onClose={()=>{setAuthMode(null);setAuthError('');setAuthMessage('');}} onSwitch={()=>{setAuthMode(authMode==='login'?'register':'login');setAuthError('');setAuthMessage('');}}/>}
+        {showSettings&&account&&<AccountSettings account={account} emailEnabled={emailEnabled} onAccount={setAccount} onClose={()=>setShowSettings(false)} onSignOut={signOut} install={installApp} installHelp={installHelp}/>}
         {shareUrl&&<div className="auth-overlay"><div className="auth-card"><h2>Share conversation</h2><p>Anyone with the link can read the text snapshot. Attachments and memory are excluded.</p><input readOnly value={shareUrl} onFocus={e=>e.target.select()}/><button onClick={()=>navigator.clipboard.writeText(shareUrl).then(()=>showNotice('Link copied')).catch(()=>showNotice('Select and copy the link manually'))}>Copy link</button><button onClick={async()=>{try{await request(`/conversations/${activeId}/share`,{method:'DELETE'});setShareUrl('');showNotice('Shared links revoked');}catch(e){showNotice(e.message);}}}>Revoke all links for this chat</button><button onClick={()=>setShareUrl('')}>Close</button></div></div>}
         {showMemory && (
           <aside className="memory-panel">
