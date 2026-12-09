@@ -3,3 +3,7 @@ node_modules/
 .env
 .env.*
 !.env.example
+
+# Local development and backup files
+/backend/db-test.js
+/backend/src/services/ai.service.before-timeout.js
