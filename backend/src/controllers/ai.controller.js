@@ -3,12 +3,13 @@ const {
     extractFacts,
     generateTitle
 } = require("../services/ai.service.js");
+const { consumeGuest, GUEST_LIMIT } = require('../services/auth');
 const memory = require("../services/memory.service.js");
 const { cleanDocuments } = require("../services/documents.service.js");
 
 const HISTORY_LIMIT = 10;
 const MAX_MESSAGE_CHARS = 8000;
-const MAX_IMAGES = 3;
+const MAX_IMAGES = 20;
 const MAX_IMAGE_CHARS = 1500000;
 const MAX_THUMB_CHARS = 80000;
 const THUMB_PREFIX = "data:image/jpeg;base64,";
@@ -150,6 +151,12 @@ const streamChat = async (req, res) => {
             });
         }
 
+        let remaining = null;
+        if (!req.user) {
+            const used = await consumeGuest(req.guestId);
+            if (used === null) return res.status(403).json({success:false,code:'LOGIN_REQUIRED',message:`You have used your ${GUEST_LIMIT} free messages. Sign in or return after your 24-hour allowance refreshes.`});
+            remaining = GUEST_LIMIT-used;
+        }
         let prompt = text;
         let promptImages = images;
         let promptDocuments = documents;
@@ -185,7 +192,10 @@ const streamChat = async (req, res) => {
         const conversationId = conversation.id;
         const needsTitle = !regenerate && conversation.title === memory.DEFAULT_TITLE;
 
-        const history = await memory.getHistory(ownerId, conversationId, HISTORY_LIMIT);
+        const history = await memory.getHistory(ownerId, conversationId, HISTORY_LIMIT, {
+            imageCap: Math.max(0, MAX_IMAGES - promptImages.length),
+            documentCap: Math.max(0, 2 - promptDocuments.length)
+        });
 
         const facts = (await memory.getFacts(ownerId)).map((fact) => fact.text);
 
@@ -206,7 +216,10 @@ const streamChat = async (req, res) => {
             }
         });
 
-        sendEvent(res, { type: "meta", conversationId, userMessage });
+        sendEvent(res, { type: "meta", conversationId, userMessage, remaining });
+        const heartbeat = setInterval(()=>{if(!res.destroyed && !res.writableEnded)res.write(': heartbeat\n\n');},10000);
+        res.once('close',()=>clearInterval(heartbeat));
+        res.once('finish',()=>clearInterval(heartbeat));
 
         let reply = "";
         let sources = [];
@@ -240,10 +253,13 @@ const streamChat = async (req, res) => {
 
                 if (error.status === 429) {
                     friendly = "Caleb AI is getting a lot of requests right now. Please try again in a minute.";
+                } else if (error.code === "ATTACHMENT_TIMEOUT" || error.code === "ANALYSIS_TIMEOUT") {
+                    friendly = "Attachment analysis exceeded its time allowance. Try again or split the files into smaller groups.";
                 } else if (error.status === 503) {
-                    friendly = "Caleb AI is very busy right now. Please try again in a moment.";
+                    friendly = "The AI service is temporarily unavailable. Please retry shortly.";
                 }
 
+                if ((error.status === 400 || error.status === 413) && (promptImages.length || promptDocuments.length || history.some(turn => turn.images?.length || turn.documents?.length))) friendly = "The AI provider could not accept this attachment request. Try fewer or smaller files, or a compatible model.";
                 sendEvent(res, { type: "error", message: friendly });
             }
         }
@@ -364,6 +380,7 @@ const renameConversation = async (req, res) => {
 
 const deleteConversation = async (req, res) => {
     const removed = await memory.deleteConversation(req.ownerId, req.params.id);
+    if(removed) await require("../services/db").query("DELETE FROM caleb_shares WHERE conversation_id=$1 AND owner_id=$2",[req.params.id,req.ownerId]);
 
     if (!removed) {
         return res.status(404).json({
