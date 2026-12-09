@@ -35,9 +35,12 @@ const getClientId = () => {
   }
 };
 
+export const setSession = token => {if(token)localStorage.setItem('caleb-session',token);else localStorage.removeItem('caleb-session');};
+export const resetGuest = () => {localStorage.removeItem(CLIENT_KEY);fallbackClientId=null;};
 const buildHeaders = (extra = {}) => ({
   "Content-Type": "application/json",
   "X-Client-Id": getClientId(),
+  ...(localStorage.getItem("caleb-session") ? {Authorization: `Bearer ${localStorage.getItem("caleb-session")}`} : {}),
   ...extra,
 });
 
@@ -52,7 +55,7 @@ export const request = async (path, options = {}) => {
   const data = await response.json();
 
   if (!response.ok || !data.success) {
-    throw new Error(data.message || "Request failed");
+    throw Object.assign(new Error(data.message || "Request failed"),{code:data.code,status:response.status});
   }
 
   return data;
@@ -67,19 +70,20 @@ export const streamChat = async ({ body, signal, onEvent }) => {
   });
 
   if (!response.ok || !response.body) {
-    let message = "Request failed";
+    let message = "Request failed", code;
 
     try {
       const data = await response.json();
-      message = data.message || message;
+      message = data.message || message; code=data.code;
     } catch (error) {
       console.error("Response error:", error);
     }
 
-    throw new Error(message);
+    throw Object.assign(new Error(message),{code,status:response.status});
   }
 
   const reader = response.body.getReader();
+  let completed=false;
   const decoder = new TextDecoder();
   let buffer = "";
 
@@ -97,8 +101,9 @@ export const streamChat = async ({ body, signal, onEvent }) => {
       const line = part.split("\n").find((entry) => entry.startsWith("data: "));
 
       if (line) {
-        onEvent(JSON.parse(line.slice(6)));
+        const event=JSON.parse(line.slice(6)); if(event.type==="done")completed=true; onEvent(event);
       }
     }
   }
+  if(!completed)throw new Error("The connection ended before the reply finished. Please retry.");
 };

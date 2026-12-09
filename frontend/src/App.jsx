@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import Markdown from "./Markdown.jsx";
-import { request, streamChat } from "./api.js";
+import AuthScreen from "./AuthScreen.jsx";
+import { request, streamChat, setSession, resetGuest } from "./api.js";
 import {
   CheckIcon,
   CloseIcon,
@@ -33,9 +34,10 @@ const SUGGESTIONS = [
 
 const GROUP_ORDER = ["Today", "Yesterday", "Previous 7 days", "Older"];
 
-const MAX_IMAGES = 3;
+const GUEST_LIMIT = 15;
+const MAX_IMAGES = 20;
 const MAX_DOCUMENTS = 2;
-const MAX_DOCUMENT_BYTES = 4 * 1024 * 1024;
+const MAX_DOCUMENT_BYTES = 20 * 1024 * 1024;
 const DOCUMENT_EXTENSIONS = ["pdf", "docx", "pptx", "xlsx", "txt", "md", "csv", "json"];
 const LEGACY_EXTENSIONS = ["doc", "ppt", "xls"];
 const MAX_IMAGE_CHARS = 1400000;
@@ -239,6 +241,27 @@ const getInitialTheme = () => {
 };
 
 function App() {
+  const [account,setAccount]=useState(null);
+  const [remaining,setRemaining]=useState(null);
+  const [authMode,setAuthMode]=useState(null);
+  const [authError,setAuthError]=useState('');
+  const [authBusy,setAuthBusy]=useState(false);
+  const [googleEnabled,setGoogleEnabled]=useState(false);
+  const [shareUrl,setShareUrl]=useState('');
+  const [shared,setShared]=useState(null);
+  const sharedToken=new URLSearchParams(location.search).get('share');
+  const [sharedError,setSharedError]=useState('');
+  const [identityVersion,setIdentityVersion]=useState(0);
+  const oauthCode=useRef(new URLSearchParams(location.search).get('google_code'));
+  const oauthStarted=useRef(false);
+  const [oauthPending,setOauthPending]=useState(!!oauthCode.current);
+  const finishLogin = data=>{setSession(data.token);setAccount(data.user);setRemaining(null);setAuthMode(null);setIdentityVersion(v=>v+1);};
+  const submitAuth=async e=>{e.preventDefault();setAuthBusy(true);setAuthError('');try{const data=await request('/auth/'+authMode,{method:'POST',body:JSON.stringify(Object.fromEntries(new FormData(e.currentTarget)))});finishLogin(data);}catch(err){setAuthError(err.message);}finally{setAuthBusy(false);}};
+  const startGoogle=async()=>{try{const d=await request('/auth/google/start',{method:'POST'});location.assign(d.url);}catch(e){setAuthError(e.message);}};
+  const signOut=async()=>{try{await request('/auth/logout',{method:'POST'});setSession(null);resetGuest();setAccount(null);setRemaining(GUEST_LIMIT);setIdentityVersion(v=>v+1);}catch(e){showNotice(e.message);}};
+  const shareChat=async()=>{if(!account){setAuthMode('login');return;}if(!window.confirm("Create a public read-only link containing the chat text? Anyone with the link can read it."))return;try{const d=await request(`/conversations/${activeId}/share`,{method:'POST'});const url=new URL(location.pathname,location.origin);url.searchParams.set('share',d.token);setShareUrl(url.href);}catch(e){showNotice(e.message);}};
+  useEffect(()=>{if(sharedToken){request('/shares/'+encodeURIComponent(sharedToken)).then(d=>setShared(d.conversation)).catch(e=>setSharedError(e.message));return;}const params=new URLSearchParams(location.search);const code=oauthCode.current;const error=params.get('auth_error');if(code||error){history.replaceState(null,'',location.pathname);if(error){setAuthMode('login');setAuthError(error);}if(code&&!oauthStarted.current){oauthStarted.current=true;request('/auth/google/exchange',{method:'POST',body:JSON.stringify({code})}).then(finishLogin).catch(e=>{setAuthMode('login');setAuthError(e.message);}).finally(()=>setOauthPending(false));}}},[]);
+
   const [conversations, setConversations] = useState([]);
   const [activeId, setActiveId] = useState(null);
   const [messages, setMessages] = useState([]);
@@ -249,6 +272,7 @@ function App() {
   const [dragging, setDragging] = useState(false);
   const documentInputRef = useRef(null);
   const [processing, setProcessing] = useState(false);
+  const guestCheckRef = useRef(false);
   const [loading, setLoading] = useState(false);
   const [status, setStatus] = useState("");
   const [listening, setListening] = useState(false);
@@ -318,7 +342,12 @@ function App() {
 
   useEffect(() => {
     const init = async () => {
+      if(sharedToken||oauthPending)return;
       try {
+        let me;
+        try{me=await request('/auth/me');}catch(e){if(e.status!==401)throw e;setSession(null);resetGuest();me=await request('/auth/me');}
+        setAccount(me.user);setRemaining(me.remaining);setGoogleEnabled(me.googleEnabled);
+        setActiveId(null);setMessages([]);
         const [list, memory] = await Promise.all([
           request("/conversations"),
           request("/memory"),
@@ -341,24 +370,29 @@ function App() {
     };
 
     init();
-  }, [showNotice]);
+  }, [showNotice, identityVersion, oauthPending]);
 
   useEffect(() => {
     if (stickRef.current) {
-      bottomRef.current?.scrollIntoView({
-        behavior: loading ? "auto" : "smooth",
-      });
+      const el=messagesRef.current; if(el)el.scrollTop=el.scrollHeight;
     }
   }, [messages, status, loading]);
 
+  // The composer has a fixed height; long drafts scroll inside the textarea.
   useEffect(() => {
-    const element = textareaRef.current;
-
-    if (!element) return;
-
-    element.style.height = "auto";
-    element.style.height = `${Math.min(element.scrollHeight, 180)}px`;
-  }, [input]);
+    if (account || sharedToken || oauthPending) return;
+    let disposed = false;
+    const refreshAllowance = async () => {
+      if (loadingRef.current) return;
+      try {
+        const me = await request('/auth/me');
+        if (!disposed && !loadingRef.current && !me.user) setRemaining(me.remaining);
+      } catch { /* The chat endpoint remains authoritative. */ }
+    };
+    window.addEventListener('focus', refreshAllowance);
+    const timer = setInterval(refreshAllowance, 60000);
+    return () => { disposed = true; clearInterval(timer); window.removeEventListener('focus', refreshAllowance); };
+  }, [account, sharedToken, oauthPending, identityVersion]);
 
   useEffect(() => {
     return () => {
@@ -462,7 +496,7 @@ function App() {
       }
 
       if (file.size > MAX_DOCUMENT_BYTES) {
-        showNotice(`"${file.name}" is larger than 4 MB.`);
+        showNotice(`"${file.name}" is larger than 20 MB.`);
         continue;
       }
 
@@ -582,8 +616,11 @@ function App() {
     const draftId = `draft-${stamp}`;
     const localUserId = `local-${stamp}`;
     let conversationId = activeId;
+    const messagesBeforeRegeneration = regenerate ? messages : null;
+    let pendingText="", flushTimer=null;
 
     abortRef.current = controller;
+    loadingRef.current=true;
     stickRef.current = true;
     setLoading(true);
     setStatus("");
@@ -629,6 +666,7 @@ function App() {
       );
     };
 
+    const flushTokens=()=>{if(flushTimer!==null)clearTimeout(flushTimer);flushTimer=null;const chunk=pendingText;pendingText='';if(chunk){setStatus("");updateDraft(item=>({text:item.text+chunk}));}};
     try {
       await streamChat({
         body: {
@@ -646,6 +684,7 @@ function App() {
         onEvent: (event) => {
           if (event.type === "meta") {
             conversationId = event.conversationId;
+            setRemaining(event.remaining);
             setActiveId(event.conversationId);
 
             if (event.userMessage) {
@@ -662,11 +701,11 @@ function App() {
           } else if (event.type === "sources") {
             updateDraft(() => ({ sources: event.sources }));
           } else if (event.type === "token") {
-            setStatus("");
-            updateDraft((item) => ({ text: item.text + event.text }));
+            pendingText+=event.text; if(flushTimer===null)flushTimer=setTimeout(flushTokens,200);
           } else if (event.type === "error") {
             showNotice(event.message);
           } else if (event.type === "done") {
+            flushTokens();
             setMessages((previous) =>
               event.message
                 ? previous.map((item) =>
@@ -678,6 +717,8 @@ function App() {
         },
       });
     } catch (error) {
+      flushTokens();
+      if(error.code === "LOGIN_REQUIRED"){setRemaining(0);setAuthError("");setAuthMode("login");if(!regenerate){setInput(text);setAttachments(images);setDocuments(documents);}setMessages(prev=>messagesBeforeRegeneration || prev.filter(item=>item.id!==localUserId&&item.id!==draftId));}
       if (error.name === "AbortError") {
         setMessages((previous) =>
           previous
@@ -715,8 +756,10 @@ function App() {
         );
       }
     } finally {
+      flushTokens();
       if (abortRef.current === controller) {
         abortRef.current = null;
+        loadingRef.current=false;
         setLoading(false);
         setStatus("");
       }
@@ -727,25 +770,32 @@ function App() {
     }
   };
 
-  const sendMessage = () => {
+  const maySendAsGuest = async () => {
+    if (account || remaining !== 0) return true;
+    if (guestCheckRef.current) return false;
+    guestCheckRef.current = true;
+    try {
+      const me = await request('/auth/me');
+      setRemaining(me.remaining);
+      if (me.user || me.remaining > 0) return true;
+      setAuthError(''); setAuthMode('login'); return false;
+    } catch (error) {
+      showNotice(error.message); return false;
+    } finally { guestCheckRef.current = false; }
+  };
+  const sendMessage = async () => {
     const text = input.trim();
-
-    if ((!text && attachments.length === 0 && documents.length === 0) || loading || processing) return;
-
+    if ((!text && attachments.length === 0 && documents.length === 0) || loading || loadingRef.current || processing || oauthPending || guestCheckRef.current) return;
+    if (!await maySendAsGuest() || loadingRef.current) return;
     if (listening) stopListening();
-
     const images = attachments;
     const docs = documents;
-
-    setInput("");
-    setAttachments([]);
-    setDocuments([]);
+    setInput(""); setAttachments([]); setDocuments([]);
     streamReply({ text, images, documents: docs });
   };
-
-  const regenerate = () => {
-    if (loading || !activeId) return;
-
+  const regenerate = async () => {
+    if (loading || loadingRef.current || !activeId || guestCheckRef.current) return;
+    if (!await maySendAsGuest() || loadingRef.current) return;
     streamReply({ text: "", regenerate: true });
   };
 
@@ -963,8 +1013,9 @@ function App() {
   const activeTitle =
     conversations.find((item) => item.id === activeId)?.title || "New chat";
 
-  const canSend = !loading && !processing && (input.trim() || attachments.length > 0 || documents.length > 0);
+  const canSend = !oauthPending && !loading && !processing && (input.trim() || attachments.length > 0 || documents.length > 0);
 
+  if(sharedToken)return <main className="shared-view"><a href={location.pathname}>Open Caleb AI</a><h1>{shared?.title||'Shared conversation'}</h1><p>Read-only text snapshot</p>{sharedError||(!shared?'Loading shared chat…':shared.messages.map((m,i)=><article key={i}><strong>{m.role==='ai'?'Caleb AI':'User'}</strong><Markdown text={m.text||''}/></article>))}</main>;
   return (
     <div className="app">
       {sidebarOpen && (
@@ -1054,6 +1105,8 @@ function App() {
           </div>
 
           <div className="header-actions">
+            {activeId && <button className="header-button" disabled={loading} onClick={shareChat}>Share</button>}
+            <button className="header-button" disabled={loading} onClick={()=>account?signOut():setAuthMode('login')}>{account?'Sign out':'Log in'}</button>
             <button className="header-button" onClick={() => setShowMemory(true)}>
               <MemoryIcon size={16} /> Memory ({facts.length})
             </button>
@@ -1099,13 +1152,13 @@ function App() {
                     <div className="message">
                       {item.role === "ai" ? (
                         item.text ? (
-                          <Markdown text={item.text} />
+                          streaming ? <div className="stream-plain">{item.text}</div> : <Markdown text={item.text} />
                         ) : (
                           <div className="typing">
                             <span></span>
                             <span></span>
                             <span></span>
-                            {status && <em>{status}</em>}
+                            <em title={status || "Caleb AI is typing"}>{status || "Caleb AI is typing…"}</em>
                           </div>
                         )
                       ) : (
@@ -1245,7 +1298,7 @@ function App() {
             <button
               className="icon-button attach"
               onClick={() => fileInputRef.current?.click()}
-              disabled={attachments.length >= MAX_IMAGES}
+              disabled={processing || attachments.length >= MAX_IMAGES}
               title="Attach an image"
             >
               <ImageIcon />
@@ -1254,7 +1307,7 @@ function App() {
             <button
               className="icon-button attach"
               onClick={() => documentInputRef.current?.click()}
-              disabled={documents.length >= MAX_DOCUMENTS}
+              disabled={processing || documents.length >= MAX_DOCUMENTS}
               title="Attach a document"
             >
               <PaperclipIcon />
@@ -1291,7 +1344,7 @@ function App() {
                 listening
                   ? "Listening..."
                   : loading
-                  ? "Caleb AI is replying. You can keep typing..."
+                  ? "Write your next message…"
                   : "Ask Caleb AI anything..."
               }
               value={input}
@@ -1309,7 +1362,7 @@ function App() {
               }}
             />
 
-            {loading && (
+            {loading ? (
               <button
                 className="icon-button stop"
                 onClick={stopGeneration}
@@ -1317,8 +1370,7 @@ function App() {
               >
                 <StopIcon />
               </button>
-            )}
-
+            ) : (
             <button
               className="icon-button send"
               onClick={sendMessage}
@@ -1327,15 +1379,17 @@ function App() {
             >
               <SendIcon />
             </button>
+            )}
           </div>
 
-          <p className="composer-hint">
-            {loading
-              ? "Send unlocks when the reply finishes. Your draft is safe."
-              : "Enter to send, Shift+Enter for a new line"}
-          </p>
+          <div className="composer-hint" aria-live="polite">
+            {!account && remaining!==null && <span className="guest-hint">{remaining > 0 ? `${remaining} free messages remaining` : <button type="button" onClick={()=>{setAuthError('');setAuthMode('login');}}>Sign in to continue</button>}</span>}
+            <span className="composer-status" title={loading ? "Caleb AI is typing; your draft is safe" : "Enter to send, Shift+Enter for a new line"}>{loading ? "Caleb AI is typing…" : <span className="keyboard-hint">Enter to send · Shift+Enter for a new line</span>}</span>
+          </div>
         </div>
 
+        {authMode && <AuthScreen mode={authMode} busy={authBusy} error={authError} exhausted={remaining===0} googleEnabled={googleEnabled} onSubmit={submitAuth} onGoogle={startGoogle} onClose={()=>{setAuthMode(null);setAuthError('');}} onSwitch={()=>{setAuthMode(authMode==='register'?'login':'register');setAuthError('');}}/>}
+        {shareUrl&&<div className="auth-overlay"><div className="auth-card"><h2>Share conversation</h2><p>Anyone with the link can read the text snapshot. Attachments and memory are excluded.</p><input readOnly value={shareUrl} onFocus={e=>e.target.select()}/><button onClick={()=>navigator.clipboard.writeText(shareUrl).then(()=>showNotice('Link copied')).catch(()=>showNotice('Select and copy the link manually'))}>Copy link</button><button onClick={async()=>{try{await request(`/conversations/${activeId}/share`,{method:'DELETE'});setShareUrl('');showNotice('Shared links revoked');}catch(e){showNotice(e.message);}}}>Revoke all links for this chat</button><button onClick={()=>setShareUrl('')}>Close</button></div></div>}
         {showMemory && (
           <aside className="memory-panel">
             <div className="memory-header">

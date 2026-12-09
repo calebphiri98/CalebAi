@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useState, memo } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import rehypeHighlight from "rehype-highlight";
@@ -71,4 +71,4 @@ function Markdown({ text }) {
   );
 }
 
-export default Markdown;
+export default memo(Markdown);
