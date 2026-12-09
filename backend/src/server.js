@@ -16,6 +16,9 @@ app.use(cors({origin:(origin,cb)=>cb(null,!origin||allowed.has(origin)),methods:
 app.use(security.localLimit);
 app.use('/api/auth',express.json({limit:'32kb'}));
 app.use('/api/auth', require('./routes/auth.routes'));
+app.use('/api/admin',express.json({limit:'16kb'}));
+app.use('/api/admin', require('./routes/admin.routes'));
+app.use('/api/activity', require('./routes/activity.routes'));
 app.use('/api/chat/stream',security.bodyGate);
 app.use(express.json({ limit: "85mb" }));
 app.use('/api', aiRoutes);
@@ -29,4 +32,4 @@ app.listen(PORT, () => {
     console.log(`Caleb AI backend running on http://localhost:${PORT}`);
 });
 // Remove expired short-lived security records periodically (no user data deletion).
-const cleanup=setInterval(async()=>{try{const {query}=require('./services/db');for(const table of ['caleb_rate_limits','caleb_account_tokens','caleb_oauth_states','caleb_oauth_codes','caleb_sessions'])await query(`DELETE FROM ${table} WHERE expires_at<=now()`);}catch{console.warn('Security cleanup failed');}},3600000);cleanup.unref();
+const cleanup=setInterval(async()=>{try{const {query}=require('./services/db');for(const table of ['caleb_rate_limits','caleb_account_tokens','caleb_oauth_states','caleb_oauth_codes','caleb_sessions'])await query(`DELETE FROM ${table} WHERE expires_at<=now()`);await query("DELETE FROM caleb_presence WHERE last_seen<now()-interval '24 hours'");await query("DELETE FROM caleb_ai_metrics WHERE created_at<now()-interval '90 days'");await query("DELETE FROM caleb_operational_metrics WHERE bucket<now()-interval '90 days'");}catch{console.warn('Security cleanup failed');}},3600000);cleanup.unref();
