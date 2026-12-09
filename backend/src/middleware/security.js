@@ -12,7 +12,7 @@ function localLimit(req,res,next){
 }
 function createLimiter(runQuery){return (scope,max,seconds,identity=req=>req.ip||'unknown')=>async(req,res,next)=>{
  try{const key=digest(`${scope}:${identity(req)}`);const r=await runQuery(`INSERT INTO caleb_rate_limits(key,used,expires_at) VALUES($1,1,now()+$2*interval '1 second') ON CONFLICT(key) DO UPDATE SET used=CASE WHEN caleb_rate_limits.expires_at<=now() THEN 1 ELSE LEAST(caleb_rate_limits.used+1,$3+1) END,expires_at=CASE WHEN caleb_rate_limits.expires_at<=now() THEN now()+$2*interval '1 second' ELSE caleb_rate_limits.expires_at END RETURNING used, GREATEST(1,ceil(extract(epoch FROM expires_at-now())))::int AS retry`,[key,seconds,max]);
- if(r.rows[0].used>max){res.set('Retry-After',String(r.rows[0].retry));return fail(res,429,'Too many requests. Please try again later.','RATE_LIMIT');}next();
+ if(r.rows[0].used>max){await require('../services/admin-metrics').operational('rate_limited');res.set('Retry-After',String(r.rows[0].retry));return fail(res,429,'Too many requests. Please try again later.','RATE_LIMIT');}next();
  }catch(e){next(e);}
 };}
 const limit=createLimiter(query);

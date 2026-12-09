@@ -21,6 +21,31 @@ const SCHEMA = `
 CREATE TABLE IF NOT EXISTS caleb_users(id UUID PRIMARY KEY, name TEXT NOT NULL, email TEXT UNIQUE NOT NULL, password_hash TEXT, google_sub TEXT UNIQUE);
 ALTER TABLE caleb_users ADD COLUMN IF NOT EXISTS email_verified_at TIMESTAMPTZ;
 UPDATE caleb_users SET email_verified_at=now() WHERE google_sub IS NOT NULL AND email_verified_at IS NULL;
+ALTER TABLE caleb_users ADD COLUMN IF NOT EXISTS suspended_at TIMESTAMPTZ;
+-- Persist roles without changing existing credentials or granting admin automatically.
+ALTER TABLE caleb_users ADD COLUMN IF NOT EXISTS role TEXT NOT NULL DEFAULT 'user';
+ALTER TABLE caleb_users ALTER COLUMN role SET DEFAULT 'user';
+UPDATE caleb_users SET role='user' WHERE role IS NULL;
+ALTER TABLE caleb_users ALTER COLUMN role SET NOT NULL;
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conrelid = 'caleb_users'::regclass
+          AND conname = 'caleb_users_role_check'
+    ) THEN
+        ALTER TABLE caleb_users ADD CONSTRAINT caleb_users_role_check
+            CHECK (role IN ('user','admin'));
+    END IF;
+END;
+$$;
+CREATE TABLE IF NOT EXISTS caleb_presence(actor_hash TEXT PRIMARY KEY,kind TEXT NOT NULL CHECK(kind IN ('account','guest')),last_seen TIMESTAMPTZ NOT NULL DEFAULT now());
+CREATE INDEX IF NOT EXISTS caleb_presence_seen_idx ON caleb_presence(last_seen);
+CREATE TABLE IF NOT EXISTS caleb_ai_metrics(id BIGSERIAL PRIMARY KEY,created_at TIMESTAMPTZ NOT NULL DEFAULT now(),kind TEXT NOT NULL,outcome TEXT NOT NULL,images INT NOT NULL,documents INT NOT NULL,duration_ms INT NOT NULL,first_token_ms INT,model TEXT,provider_status INT,operation TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS caleb_ai_metrics_created_idx ON caleb_ai_metrics(created_at);
+CREATE TABLE IF NOT EXISTS caleb_operational_metrics(bucket TIMESTAMPTZ NOT NULL,event TEXT NOT NULL,total BIGINT NOT NULL DEFAULT 0,PRIMARY KEY(bucket,event));
+CREATE TABLE IF NOT EXISTS caleb_admin_audit(id BIGSERIAL PRIMARY KEY,actor_id UUID NOT NULL,action TEXT NOT NULL,target_id UUID,created_at TIMESTAMPTZ NOT NULL DEFAULT now());
+CREATE TABLE IF NOT EXISTS caleb_announcement(id INT PRIMARY KEY CHECK(id=1),message TEXT NOT NULL,updated_at TIMESTAMPTZ NOT NULL DEFAULT now());
 CREATE TABLE IF NOT EXISTS caleb_account_tokens(token_hash TEXT PRIMARY KEY,user_id UUID NOT NULL REFERENCES caleb_users(id) ON DELETE CASCADE,purpose TEXT NOT NULL CHECK(purpose IN ('verify','reset')),email TEXT NOT NULL,expires_at TIMESTAMPTZ NOT NULL);
 CREATE INDEX IF NOT EXISTS caleb_account_tokens_user_idx ON caleb_account_tokens(user_id,purpose);
 CREATE TABLE IF NOT EXISTS caleb_rate_limits(key TEXT PRIMARY KEY,used INT NOT NULL,expires_at TIMESTAMPTZ NOT NULL);

@@ -21,7 +21,7 @@ router.post('/register',throttle,emailThrottle('register'),async(req,res)=>{
 router.post('/login',throttle,limit('login-email',10,900,req=>String(req.body?.email||'').trim().toLowerCase()),async(req,res)=>{
  const id=guest(req),password=String(req.body?.password||'');if(!id||password.length>128)return fail(res,400,'Invalid login.');
  const r=await query('SELECT * FROM caleb_users WHERE email=$1',[String(req.body?.email||'').trim().toLowerCase()]);
- if(!r.rowCount||!await auth.verify(password,r.rows[0].password_hash))return fail(res,401,'Invalid email or password.');
+ if(!r.rowCount||r.rows[0].suspended_at||!await auth.verify(password,r.rows[0].password_hash)){await require('../services/admin-metrics').operational('login_failed');return fail(res,401,'Invalid email or password.');}
  res.json(await auth.session(r.rows[0],id,r.rows[0].password_hash));
 });
 router.get('/me',requireClient,async(req,res)=>res.json({success:true,user:req.user?auth.publicUser(req.user):null,remaining:req.user?null:await auth.guestRemaining(req.guestId),emailEnabled:security.configured(),googleEnabled:!!(process.env.GOOGLE_CLIENT_ID&&process.env.GOOGLE_CLIENT_SECRET&&process.env.GOOGLE_REDIRECT_URI&&process.env.FRONTEND_URL)}));
@@ -76,7 +76,7 @@ router.get('/google/callback',async(req,res)=>{
  const infoRes=await fetch('https://openidconnect.googleapis.com/v1/userinfo',{headers:{Authorization:`Bearer ${tokens.access_token}`},signal:AbortSignal.timeout(20000)});const info=await infoRes.json();if(!infoRes.ok||!info.email_verified||!info.sub||!info.email)throw Error('Unverified Google account');
  const email=info.email.toLowerCase();let r=await query('SELECT * FROM caleb_users WHERE google_sub=$1',[info.sub]);
  if(!r.rowCount){r=await query('INSERT INTO caleb_users(id,name,email,google_sub,email_verified_at) VALUES($1,$2,$3,$4,now()) ON CONFLICT(email) DO NOTHING RETURNING *',[auth.randomUUID(),String(info.name||email).slice(0,100),email,info.sub]);}
- if(!r.rowCount)throw Error('Email already registered; use password sign-in');
+ if(!r.rowCount||r.rows[0].suspended_at)throw Error('Account unavailable or email already registered');
  const code=auth.secret();await query("INSERT INTO caleb_oauth_codes(code_hash,guest_id,user_id,expires_at) VALUES($1,$2,$3,now()+interval '2 minutes')",[auth.hash(code),s.rows[0].guest_id,r.rows[0].id]);front.searchParams.set('google_code',code);
  }catch(e){console.error('Google sign-in:',e.message);front.searchParams.set('auth_error','Google sign-in failed. If you already registered with a password, use that method.');}res.redirect(front.href);
 });
