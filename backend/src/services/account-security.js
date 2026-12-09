@@ -39,7 +39,7 @@ async function issue(user,purpose){
   await c.query('DELETE FROM caleb_account_tokens WHERE user_id=$1 AND purpose=$2',[user.id,purpose]);
   await c.query("INSERT INTO caleb_account_tokens(token_hash,user_id,purpose,email,expires_at) VALUES($1,$2,$3,$4,now()+$5*interval '1 minute')",[digest,user.id,purpose,user.email,expiry[purpose]]);
  });
- try{await deliver(user,purpose,token);return true;}catch(e){await query('DELETE FROM caleb_account_tokens WHERE token_hash=$1',[digest]);console.warn('Account email delivery failed (Brevo)', Number.isInteger(e?.providerStatus)?`HTTP ${e.providerStatus}`:'transport error');return false;}
+ try{await deliver(user,purpose,token);await require('./admin-metrics').operational(`email_${purpose}_accepted`);return true;}catch(e){await require('./admin-metrics').operational(`email_${purpose}_failed`);await query('DELETE FROM caleb_account_tokens WHERE token_hash=$1',[digest]);console.warn('Account email delivery failed (Brevo)', Number.isInteger(e?.providerStatus)?`HTTP ${e.providerStatus}`:'transport error');return false;}
 }
 async function consume(token,purpose,newHash){
  if(!tokenValid(token))return false;

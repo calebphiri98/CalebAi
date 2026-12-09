@@ -439,7 +439,8 @@ async function* streamAIResponse({
     documents = [],
     history = [],
     facts = [],
-    signal
+    signal,
+    onModel
 }) {
     const contents = buildContents(message, history, images, documents);
     const uploaded = [];
@@ -506,6 +507,7 @@ async function* streamAIResponse({
             hasAttachments
         });
 
+        if (onModel) onModel(opened.model);
         const modelParts = [];
         const calls = [];
 

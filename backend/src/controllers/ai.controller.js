@@ -92,6 +92,8 @@ const cleanImages = (raw) => {
 };
 
 const streamChat = async (req, res) => {
+    const started = Date.now();
+    let metrics = null;
     try {
         const ownerId = req.ownerId;
         const text = String(req.body.message || "").trim();
@@ -195,6 +197,7 @@ const streamChat = async (req, res) => {
         }
 
         if (!regenerate && !userMessage) return res.status(409).json({success:false,message:"Chat is no longer available."});
+        metrics = {kind:req.user?'account':'guest',outcome:'failed',images:promptImages.length,documents:promptDocuments.length,firstToken:null,model:null,providerStatus:null,operation:edit?'edit':regenerate?'regenerate':'chat'};
         const conversationId = conversation.id;
         const needsTitle = !regenerate && conversation.title === memory.DEFAULT_TITLE;
 
@@ -240,9 +243,11 @@ const streamChat = async (req, res) => {
                 documents: promptDocuments,
                 history,
                 facts,
-                signal: controller.signal
+                signal: controller.signal,
+                onModel: model => {metrics.model=String(model).slice(0,100);}
             })) {
                 if (event.type === "token") {
+                    if(metrics.firstToken===null)metrics.firstToken=Date.now()-started;
                     reply += event.text;
                 }
 
@@ -255,6 +260,7 @@ const streamChat = async (req, res) => {
         } catch (error) {
             if (!controller.signal.aborted) {
                 failed = true;
+                metrics.providerStatus=Number.isInteger(error.status)?error.status:null;
                 console.error("AI Error:", error.status || "", String(error.message).slice(0, 160));
 
                 let friendly = "Failed to generate AI response";
@@ -289,6 +295,8 @@ const streamChat = async (req, res) => {
             }
         }
 
+        metrics.outcome=stopped?'stopped':failed||!aiMessage?'failed':'completed';
+        metrics.duration=Date.now()-started;
         sendEvent(res, { type: "done", message: aiMessage, replacementFailed: regenerate && !aiMessage });
         res.end();
 
@@ -334,6 +342,8 @@ const streamChat = async (req, res) => {
         } else if (!res.writableEnded) {
             res.end();
         }
+    } finally {
+        if(metrics){metrics.duration ??= Date.now()-started; await require("../services/admin-metrics").record(metrics);}
     }
 };
 
