@@ -19,6 +19,12 @@ pool.on("error", (error) => {
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS caleb_users(id UUID PRIMARY KEY, name TEXT NOT NULL, email TEXT UNIQUE NOT NULL, password_hash TEXT, google_sub TEXT UNIQUE);
+ALTER TABLE caleb_users ADD COLUMN IF NOT EXISTS email_verified_at TIMESTAMPTZ;
+UPDATE caleb_users SET email_verified_at=now() WHERE google_sub IS NOT NULL AND email_verified_at IS NULL;
+CREATE TABLE IF NOT EXISTS caleb_account_tokens(token_hash TEXT PRIMARY KEY,user_id UUID NOT NULL REFERENCES caleb_users(id) ON DELETE CASCADE,purpose TEXT NOT NULL CHECK(purpose IN ('verify','reset')),email TEXT NOT NULL,expires_at TIMESTAMPTZ NOT NULL);
+CREATE INDEX IF NOT EXISTS caleb_account_tokens_user_idx ON caleb_account_tokens(user_id,purpose);
+CREATE TABLE IF NOT EXISTS caleb_rate_limits(key TEXT PRIMARY KEY,used INT NOT NULL,expires_at TIMESTAMPTZ NOT NULL);
+CREATE INDEX IF NOT EXISTS caleb_rate_limits_expiry_idx ON caleb_rate_limits(expires_at);
 CREATE TABLE IF NOT EXISTS caleb_sessions(token_hash TEXT PRIMARY KEY, user_id UUID REFERENCES caleb_users(id) ON DELETE CASCADE, expires_at TIMESTAMPTZ NOT NULL);
 CREATE TABLE IF NOT EXISTS caleb_guest_usage(guest_id TEXT PRIMARY KEY, used INT NOT NULL, window_started_at TIMESTAMPTZ NOT NULL DEFAULT now());
 -- Give existing guest identities a fresh allowance without deleting history or accounts.

@@ -4,14 +4,16 @@ const { query,transaction } = require('./db');
 const derive = promisify(scrypt);
 const hash = value => createHash('sha256').update(value).digest('hex');
 const secret = () => randomBytes(32).toString('hex');
-const publicUser = u => ({id:u.id, name:u.name, email:u.email});
+const publicUser = u => ({id:u.id, name:u.name, email:u.email,emailVerified:!!(u.email_verified_at || u.google_sub),hasPassword:!!u.password_hash,googleAccount:!!u.google_sub});
 async function passwordHash(password) { const salt=secret(); return salt+':'+(await derive(password,salt,64)).toString('hex'); }
-async function verify(password, stored) { if (!stored) return false; const [salt, key]=stored.split(':'); const actual=await derive(password,salt,64); return timingSafeEqual(actual,Buffer.from(key,'hex')); }
-async function session(user, guest) {
+async function verify(password, stored) { if (typeof stored!=='string'||!/^([a-f0-9]{64}):([a-f0-9]{128})$/.test(stored)) return false; const [salt, key]=stored.split(':'); const actual=await derive(password,salt,64); return timingSafeEqual(actual,Buffer.from(key,'hex')); }
+async function session(user, guest, expectedPasswordHash = null) {
  const token=secret();
  // Claim guest history only once; a spent guest identity cannot be reused.
  await transaction(async client=>{
  const q=(...args)=>client.query(...args);
+ const locked=await q('SELECT password_hash FROM caleb_users WHERE id=$1 FOR UPDATE',[user.id]);
+ if(!locked.rowCount||(expectedPasswordHash!==null&&locked.rows[0].password_hash!==expectedPasswordHash))throw Object.assign(Error('Sign-in changed; retry.'),{status:409});
  const claim=await q('INSERT INTO caleb_guest_claims(guest_id,user_id) VALUES($1,$2) ON CONFLICT DO NOTHING RETURNING guest_id',[guest,user.id]);
  if(claim.rowCount) {
   await q('UPDATE caleb_conversations SET owner_id=$1 WHERE owner_id=$2',[`account:${user.id}`,guest]);
