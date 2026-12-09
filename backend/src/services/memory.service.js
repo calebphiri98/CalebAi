@@ -3,7 +3,7 @@ const { query } = require("./db.js");
 
 const DEFAULT_TITLE = "New chat";
 const FACT_LIMIT = 100;
-const HISTORY_IMAGE_CAP = 4;
+const HISTORY_IMAGE_CAP = 20;
 const HISTORY_DOCUMENT_CAP = 2;
 const UUID_PATTERN =
     /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -218,7 +218,7 @@ const getConversation = async (ownerId, id) => {
     };
 };
 
-const getHistory = async (ownerId, conversationId, limit) => {
+const getHistory = async (ownerId, conversationId, limit, { imageCap = HISTORY_IMAGE_CAP, documentCap = HISTORY_DOCUMENT_CAP } = {}) => {
     if (!isUuid(conversationId)) {
         return [];
     }
@@ -256,7 +256,7 @@ const getHistory = async (ownerId, conversationId, limit) => {
     for (let index = rows.length - 1; index >= 0; index -= 1) {
         const total = counts.get(rows[index].id) || 0;
 
-        if (total > 0 && used + total <= HISTORY_IMAGE_CAP) {
+        if (total > 0 && used + total <= imageCap) {
             chosen.push(rows[index].id);
             used += total;
         }
@@ -284,7 +284,7 @@ const getHistory = async (ownerId, conversationId, limit) => {
     for (let index = rows.length - 1; index >= 0; index -= 1) {
         const total = docCounts.get(rows[index].id) || 0;
 
-        if (total > 0 && usedDocs + total <= HISTORY_DOCUMENT_CAP) {
+        if (total > 0 && usedDocs + total <= documentCap) {
             chosenDocs.push(rows[index].id);
             usedDocs += total;
         }
@@ -299,8 +299,8 @@ const getHistory = async (ownerId, conversationId, limit) => {
         const hadDocs = (docCounts.get(row.id) || 0) > 0;
         let text = row.text;
 
-        if (!text && hadImages && attached.length === 0) {
-            text = "[An earlier image is no longer shown]";
+        if (hadImages && attached.length === 0) {
+            text = `${text ? `${text}\n` : ""}[Earlier images are not included in this request; ask for re-upload if needed]`;
         }
 
         if (hadDocs && attachedDocs.length === 0) {

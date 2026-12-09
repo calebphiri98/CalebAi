@@ -1,7 +1,7 @@
 const MAX_DOCUMENTS = 2;
-const MAX_FILE_BYTES = 4 * 1024 * 1024;
+const MAX_FILE_BYTES = 20 * 1024 * 1024;
 const MAX_BASE64_CHARS = Math.ceil((MAX_FILE_BYTES * 4) / 3) + 8;
-const MAX_TEXT_CHARS = 60000;
+const MAX_TEXT_CHARS = 1200000;
 const BASE64_PATTERN = /^[A-Za-z0-9+/]+={0,2}$/;
 
 const LEGACY_EXTENSIONS = new Set(["doc", "ppt", "xls"]);
@@ -146,8 +146,7 @@ const cleanOne = async (item) => {
     let truncated = false;
 
     if (text.length > MAX_TEXT_CHARS) {
-        text = text.slice(0, MAX_TEXT_CHARS);
-        truncated = true;
+        return fail(`"${name}" contains too much extracted text. Split the document into smaller sections to avoid incomplete analysis.`);
     }
 
     return { ok: true, document: { ...base, text, truncated } };

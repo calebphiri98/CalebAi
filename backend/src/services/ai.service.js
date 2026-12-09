@@ -1,11 +1,18 @@
 const { GoogleGenAI } = require("@google/genai");
 const { searchWeb } = require("./webSearch.service.js");
 
+const positiveMs = (name, floor, ceiling) => {
+    const value = Number(process.env[name]);
+    return Number.isFinite(value) && value > 0 ? Math.min(ceiling, Math.max(floor, value)) : floor;
+};
+const SDK_TIMEOUT_MS = positiveMs("AI_HTTP_TIMEOUT_MS", 900000, 1800000);
+const ATTACHMENT_PREP_MS = positiveMs("ATTACHMENT_PREP_TIMEOUT_MS", 300000, 900000);
+const ATTACHMENT_TOTAL_MS = positiveMs("ATTACHMENT_TOTAL_TIMEOUT_MS", 1200000, 3600000);
 const ai = new GoogleGenAI({
-    apiKey: process.env.GEMINI_API_KEY
+    apiKey: process.env.GEMINI_API_KEY, httpOptions:{timeout:SDK_TIMEOUT_MS}
 });
 
-const MODEL = "gemini-3-flash-preview";
+const MODEL = process.env.GEMINI_MODEL || "gemini-3-flash-preview";
 const FALLBACK_MODELS = (process.env.FALLBACK_MODELS || process.env.FALLBACK_MODEL || "")
     .split(",")
     .map((name) => name.trim())
@@ -15,6 +22,7 @@ const MAX_TOOL_ROUNDS = 3;
 const MAX_SOURCES = 4;
 const SOURCE_CHARS = 800;
 const FIRST_TOKEN_TIMEOUT_MS = Number(process.env.FIRST_TOKEN_TIMEOUT_MS) || 12000;
+const ATTACHMENT_TIMEOUT_MS = positiveMs("ATTACHMENT_TIMEOUT_MS", 300000, 900000);
 const MAX_MODELS_PER_REQUEST = 4;
 const BUSY_ATTEMPTS = 2;
 const BUSY_STATUS = new Set([500, 503, 504]);
@@ -57,7 +65,9 @@ const BASE_SYSTEM_INSTRUCTION = [
     "- Your name is Caleb AI.",
     "- You are a helpful, intelligent, practical and friendly personal AI assistant.",
     "- When someone asks who you are, introduce yourself as Caleb AI.",
-    "- Do not describe yourself as \"Google's AI assistant\" unless specifically asked about the underlying model.",
+    "- Explain that Caleb developed Caleb AI as an independent assistant application, including its interface, conversation features, memory, document analysis and integrations.",
+    "- Do not introduce the underlying model in ordinary greetings or general questions about your identity.",
+    "- When asked how you were trained, distinguish Caleb's application development and configuration from the underlying model's training. Say that Caleb developed and configured Caleb AI using a Google Gemini model, not that Caleb trained the foundation model from scratch. Do not invent training data, fine-tuning or model ownership.",
     "",
     "Your behaviour:",
     "- Be clear and direct.",
@@ -65,6 +75,7 @@ const BASE_SYSTEM_INSTRUCTION = [
     "- When the user is learning something, explain concepts step by step.",
     "- When helping with programming, provide practical instructions and explain why each step is needed.",
     "- If you are uncertain about something, say so instead of inventing information.",
+    "- When asked to analyse all attached images, use their numbered labels and account for every image in the current message. If any image or document is unreadable, identify it rather than silently skipping it.",
     "- Never claim to have performed an action that you have not actually performed.",
     "- Ask for clarification when an important requirement is unclear.",
     "",
@@ -166,9 +177,9 @@ const quotaDelayMs = (error) => {
     return Math.min(Math.max(seconds * 1000, COOLDOWN_MS.quotaMin), COOLDOWN_MS.quotaMax);
 };
 
-const pickModels = () => {
+const pickModels = (heavy) => {
     const all = Array.from(new Set([MODEL, ...FALLBACK_MODELS]));
-    const ready = all.filter((model) => !isCoolingDown(model));
+    const ready = all.filter((model) => !isCoolingDown(`${model}:${heavy ? "attachment" : "text"}`));
 
     return (ready.length > 0 ? ready : all).slice(0, MAX_MODELS_PER_REQUEST);
 };
@@ -199,9 +210,10 @@ const formatMemory = (facts) => {
 };
 
 const imageParts = (images) =>
-    (images || []).map((image) => ({
-        inlineData: { mimeType: image.mimeType, data: image.data }
-    }));
+    (images || []).flatMap((image, index, all) => [
+        { text: `Image ${index + 1} of ${all.length} in this message:` },
+        { inlineData: { mimeType: image.mimeType, data: image.data } }
+    ]);
 
 const documentParts = (documents) => {
     const parts = [];
@@ -254,10 +266,10 @@ const buildContents = (message, history, images = [], documents = []) => {
 
     return contents;
 };
-const buildConfig = (model, systemInstruction, abortSignal, withTools) => {
-    const config = { systemInstruction, abortSignal };
+const buildConfig = (model, systemInstruction, abortSignal, withTools, heavy) => {
+    const config = { systemInstruction, abortSignal, httpOptions: { timeout: SDK_TIMEOUT_MS } };
 
-    if (model === MODEL) {
+    if (model === MODEL && !heavy) {
         config.thinkingConfig = FAST_THINKING;
     }
 
@@ -268,15 +280,19 @@ const buildConfig = (model, systemInstruction, abortSignal, withTools) => {
     return config;
 };
 
-const openStream = async ({ contents, systemInstruction, signal, withTools }) => {
+const openStream = async ({ contents, systemInstruction, signal, withTools, hasAttachments = false }) => {
+    const heavy = hasAttachments || contents.some(turn => turn.parts.some(p => p.inlineData || p.fileData || (p.text || '').length > 20000));
+    const timeout = heavy ? ATTACHMENT_TIMEOUT_MS : Math.max(FIRST_TOKEN_TIMEOUT_MS, 30000);
+
     let lastError = null;
 
-    for (const model of pickModels()) {
+    for (const model of pickModels(heavy)) {
         for (let attempt = 1; attempt <= BUSY_ATTEMPTS; attempt += 1) {
             if (signal && signal.aborted) {
                 throw new Error("Request aborted");
             }
 
+            const key = `${model}:${heavy ? "attachment" : "text"}`;
             const attemptController = new AbortController();
             const forwardAbort = () => attemptController.abort();
             let timedOut = false;
@@ -288,7 +304,7 @@ const openStream = async ({ contents, systemInstruction, signal, withTools }) =>
             const timer = setTimeout(() => {
                 timedOut = true;
                 attemptController.abort();
-            }, FIRST_TOKEN_TIMEOUT_MS);
+            }, timeout);
 
             try {
                 const stream = await ai.models.generateContentStream({
@@ -297,7 +313,8 @@ const openStream = async ({ contents, systemInstruction, signal, withTools }) =>
                         model,
                         systemInstruction,
                         attemptController.signal,
-                        withTools
+                        withTools,
+                        heavy
                     ),
                     contents
                 });
@@ -307,7 +324,7 @@ const openStream = async ({ contents, systemInstruction, signal, withTools }) =>
 
                 clearTimeout(timer);
 
-                return { model, first, iterator };
+                return { model, first, iterator, cleanup: () => signal?.removeEventListener("abort", forwardAbort) };
             } catch (error) {
                 clearTimeout(timer);
 
@@ -323,10 +340,10 @@ const openStream = async ({ contents, systemInstruction, signal, withTools }) =>
 
                 if (timedOut) {
                     console.log(
-                        `Model ${model} gave no answer within ${FIRST_TOKEN_TIMEOUT_MS} ms, trying the next model`
+                        `Model ${model} gave no answer within ${timeout} ms, trying the next model`
                     );
-                    coolDown(model, COOLDOWN_MS.timeout);
-                    lastError = Object.assign(new Error("Model timed out"), { status: 503 });
+                    coolDown(key, COOLDOWN_MS.timeout);
+                    lastError = Object.assign(new Error("Model timed out"), { status: 503, code: heavy ? "ATTACHMENT_TIMEOUT" : "TEXT_TIMEOUT" });
                     break;
                 }
 
@@ -335,13 +352,13 @@ const openStream = async ({ contents, systemInstruction, signal, withTools }) =>
                     console.log(
                         `Model ${model} is out of quota, skipping it for ${Math.round(wait / 1000)} s`
                     );
-                    coolDown(model, wait);
+                    coolDown(key, wait);
                     break;
                 }
 
                 if (error.status === 404) {
                     console.log(`Model ${model} was not found, skipping it`);
-                    coolDown(model, COOLDOWN_MS.missing);
+                    coolDown(key, COOLDOWN_MS.missing);
                     break;
                 }
 
@@ -354,7 +371,7 @@ const openStream = async ({ contents, systemInstruction, signal, withTools }) =>
                 );
 
                 if (attempt === BUSY_ATTEMPTS) {
-                    coolDown(model, COOLDOWN_MS.busy);
+                    coolDown(key, COOLDOWN_MS.busy);
                 } else {
                     await sleep(700 * attempt);
                 }
@@ -366,6 +383,7 @@ const openStream = async ({ contents, systemInstruction, signal, withTools }) =>
 };
 
 async function* chunksFrom(opened) {
+    try {
     if (!opened.first.done) {
         yield opened.first.value;
     }
@@ -379,6 +397,7 @@ async function* chunksFrom(opened) {
 
         yield next.value;
     }
+    } finally { opened.cleanup?.(); await opened.iterator.return?.(); }
 }
 
 const runSearchCall = async (call, sourceMap) => {
@@ -422,6 +441,51 @@ async function* streamAIResponse({
     signal
 }) {
     const contents = buildContents(message, history, images, documents);
+    const uploaded = [];
+    const originalSignal = signal;
+    const hasAttachments = images.length > 0 || documents.length > 0 || history.some(turn => turn.images?.length || turn.documents?.length) || contents.some(turn => turn.parts.some(p => p.inlineData || (p.text || '').length > 20000));
+    const deadlineSignal = hasAttachments ? AbortSignal.timeout(ATTACHMENT_TOTAL_MS) : null;
+    if (deadlineSignal) signal = originalSignal ? AbortSignal.any([originalSignal, deadlineSignal]) : deadlineSignal;
+    try {
+        const inlineParts = contents.flatMap(c => c.parts).filter(p => p.inlineData);
+        const inlineSize = inlineParts.reduce((n,p)=>n+p.inlineData.data.length,0);
+        const imageCount = inlineParts.filter(p => p.inlineData.mimeType.startsWith('image/')).length;
+        // Prefer file references for many images or large inline payloads, retaining every attachment.
+        if(inlineSize > 14 * 1024 * 1024 || imageCount > 10) {
+            const total = inlineParts.length;
+            let completed = 0;
+            const prepare = async part => {
+                const {mimeType,data}=part.inlineData;
+                const fileSignal = signal ? AbortSignal.any([signal, AbortSignal.timeout(ATTACHMENT_PREP_MS)]) : AbortSignal.timeout(ATTACHMENT_PREP_MS);
+                try {
+                    const file = await ai.files.upload({file:new Blob([Buffer.from(data,"base64")],{type:mimeType}),config:{mimeType,abortSignal:fileSignal,httpOptions:{timeout:ATTACHMENT_PREP_MS}}});
+                    if (file.name) uploaded.push(file.name);
+                    let current=file;
+                    while(current.state === "PROCESSING") {
+                        if(fileSignal.aborted) throw fileSignal.reason;
+                        await sleep(1500);
+                        current=await ai.files.get({name:file.name,config:{abortSignal:fileSignal,httpOptions:{timeout:ATTACHMENT_PREP_MS}}});
+                    }
+                    if(fileSignal.aborted) throw fileSignal.reason;
+                    if(current.state !== "ACTIVE" || !current.uri) throw new Error("The provider could not prepare an attachment.");
+                    delete part.inlineData;
+                    part.fileData={fileUri:current.uri,mimeType};
+                } catch (error) {
+                    if(fileSignal.aborted && !originalSignal?.aborted) throw Object.assign(new Error("Attachment preparation timed out"),{code:"ATTACHMENT_TIMEOUT"});
+                    throw error;
+                }
+            };
+            yield {type:"status",text:`Preparing files (${completed}/${total})…`};
+            for(let index=0; index<total; index+=3) {
+                if(signal?.aborted) throw signal.reason;
+                const results=await Promise.allSettled(inlineParts.slice(index,index+3).map(prepare));
+                const failure=results.find(result=>result.status==='rejected');
+                if(failure) throw failure.reason;
+                completed+=results.length;
+                yield {type:"status",text:`Preparing files (${completed}/${total})…`};
+            }
+        }
+
     const systemInstruction =
         BASE_SYSTEM_INSTRUCTION + TOOL_GUIDE + formatDate() + formatMemory(facts);
 
@@ -430,14 +494,15 @@ async function* streamAIResponse({
     let produced = false;
     let firstTokenLogged = false;
 
-    yield { type: "status", text: "Thinking..." };
+    yield { type: "status", text: hasAttachments ? "Analysing attachments…" : "Thinking…" };
 
     for (let round = 0; round <= MAX_TOOL_ROUNDS; round += 1) {
         const opened = await openStream({
             contents,
             systemInstruction,
             signal,
-            withTools: round < MAX_TOOL_ROUNDS
+            withTools: round < MAX_TOOL_ROUNDS,
+            hasAttachments
         });
 
         const modelParts = [];
@@ -445,7 +510,7 @@ async function* streamAIResponse({
 
         for await (const chunk of chunksFrom(opened)) {
             if (signal && signal.aborted) {
-                return;
+                throw signal.reason || new Error("Request aborted");
             }
 
             const candidate = chunk.candidates && chunk.candidates[0];
@@ -503,8 +568,15 @@ async function* streamAIResponse({
 
     console.log(`Full reply finished after ${Date.now() - startedAt} ms`);
 
+    if (signal?.aborted) throw signal.reason || new Error("Request aborted");
     if (!produced) {
         throw new Error("The model returned no text");
+    }
+    } catch (error) {
+        if(deadlineSignal?.aborted && !originalSignal?.aborted) throw Object.assign(new Error("Attachment analysis timed out"),{code:"ANALYSIS_TIMEOUT"});
+        throw error;
+    } finally {
+        await Promise.allSettled(uploaded.map(name=>ai.files.delete({name,config:{httpOptions:{timeout:15000},abortSignal:AbortSignal.timeout(15000)}})));
     }
 }
 
