@@ -1,5 +1,5 @@
 const { randomUUID } = require("crypto");
-const { query } = require("./db.js");
+const { query, transaction } = require("./db.js");
 
 const DEFAULT_TITLE = "New chat";
 const FACT_LIMIT = 100;
@@ -181,6 +181,11 @@ const createConversation = async (ownerId, title = DEFAULT_TITLE) => {
     return { ...toConversation(result.rows[0]), messages: [] };
 };
 
+const getConversationMeta=async(ownerId,id)=>{
+ if(!isUuid(id))return null;
+ const r=await query('SELECT id,title,created_at,updated_at FROM caleb_conversations WHERE id=$1 AND owner_id=$2',[id,ownerId]);return r.rowCount?toConversation(r.rows[0]):null;
+};
+
 const getConversation = async (ownerId, id) => {
     if (!isUuid(id)) {
         return null;
@@ -207,8 +212,7 @@ const getConversation = async (ownerId, id) => {
 
     const userIds = messages.rows.filter((row) => row.role === "user").map((row) => row.id);
 
-    const thumbs = await loadThumbs(userIds);
-    const chips = await loadDocumentChips(userIds);
+    const [thumbs,chips] = await Promise.all([loadThumbs(userIds),loadDocumentChips(userIds)]);
 
     return {
         ...toConversation(found.rows[0]),
@@ -218,7 +222,7 @@ const getConversation = async (ownerId, id) => {
     };
 };
 
-const getHistory = async (ownerId, conversationId, limit, { imageCap = HISTORY_IMAGE_CAP, documentCap = HISTORY_DOCUMENT_CAP } = {}) => {
+const getHistory = async (ownerId, conversationId, limit, { imageCap = HISTORY_IMAGE_CAP, documentCap = HISTORY_DOCUMENT_CAP, beforeSeq = null } = {}) => {
     if (!isUuid(conversationId)) {
         return [];
     }
@@ -227,27 +231,27 @@ const getHistory = async (ownerId, conversationId, limit, { imageCap = HISTORY_I
         `SELECT m.id, m.role, m.text
          FROM caleb_messages m
          JOIN caleb_conversations c ON c.id = m.conversation_id
-         WHERE m.conversation_id = $1 AND c.owner_id = $2
+         WHERE m.conversation_id = $1 AND c.owner_id = $2 AND ($4::bigint IS NULL OR m.seq < $4)
          ORDER BY m.seq DESC
          LIMIT $3`,
-        [conversationId, ownerId, limit + 1]
+        [conversationId, ownerId, limit + 1, beforeSeq]
     );
 
-    const rows = result.rows.slice(1).reverse();
+    const rows = (beforeSeq===null?result.rows.slice(1):result.rows.slice(0,limit)).reverse();
     const userIds = rows.filter((row) => row.role === "user").map((row) => row.id);
 
     const counts = new Map();
-
+    const docCounts = new Map();
     if (userIds.length > 0) {
-        const counted = await query(
+        const [counted,countedDocs] = await Promise.all([query(
             `SELECT message_id, COUNT(*)::int AS total
              FROM caleb_message_images
              WHERE message_id = ANY($1::uuid[])
              GROUP BY message_id`,
             [userIds]
-        );
-
+        ),query(`SELECT message_id, COUNT(*)::int AS total FROM caleb_message_documents WHERE message_id = ANY($1::uuid[]) GROUP BY message_id`,[userIds])]);
         counted.rows.forEach((row) => counts.set(row.message_id, row.total));
+        countedDocs.rows.forEach(row=>docCounts.set(row.message_id,row.total));
     }
 
     const chosen = [];
@@ -262,22 +266,6 @@ const getHistory = async (ownerId, conversationId, limit, { imageCap = HISTORY_I
         }
     }
 
-    const images = await loadFullImages(chosen);
-
-    const docCounts = new Map();
-
-    if (userIds.length > 0) {
-        const countedDocs = await query(
-            `SELECT message_id, COUNT(*)::int AS total
-             FROM caleb_message_documents
-             WHERE message_id = ANY($1::uuid[])
-             GROUP BY message_id`,
-            [userIds]
-        );
-
-        countedDocs.rows.forEach((row) => docCounts.set(row.message_id, row.total));
-    }
-
     const chosenDocs = [];
     let usedDocs = 0;
 
@@ -290,7 +278,7 @@ const getHistory = async (ownerId, conversationId, limit, { imageCap = HISTORY_I
         }
     }
 
-    const documents = await loadFullDocuments(chosenDocs);
+    const [images,documents] = await Promise.all([loadFullImages(chosen),loadFullDocuments(chosenDocs)]);
 
     return rows.map((row) => {
         const attached = images.get(row.id) || [];
@@ -347,6 +335,8 @@ const addMessage = async (ownerId, conversationId, role, text, extra = {}) => {
         return null;
     }
 
+    return transaction(async client=>{
+    const query=(...args)=>client.query(...args);
     const touched = await query(
         `UPDATE caleb_conversations
          SET updated_at = now()
@@ -371,117 +361,50 @@ const addMessage = async (ownerId, conversationId, role, text, extra = {}) => {
     const row = result.rows[0];
     const stored = [];
 
-    if (role === "user" && Array.isArray(extra.images)) {
-        for (let index = 0; index < extra.images.length; index += 1) {
-            const image = extra.images[index];
-            const imageId = randomUUID();
-
-            await query(
-                `INSERT INTO caleb_message_images (id, message_id, mime_type, data, thumb, position)
-                 VALUES ($1, $2, $3, $4, $5, $6)`,
-                [
-                    imageId,
-                    row.id,
-                    image.mimeType,
-                    Buffer.from(image.data, "base64"),
-                    image.thumb,
-                    index
-                ]
-            );
-
-            stored.push({ id: imageId, thumb: image.thumb });
-        }
+    if (role === 'user' && extra.images?.length) {
+        const values=[];
+        const slots=extra.images.map((image,index)=>{
+            const id=randomUUID();stored.push({id,thumb:image.thumb});
+            const base=values.length;values.push(id,row.id,image.mimeType,Buffer.from(image.data,'base64'),image.thumb,index);
+            return '('+Array.from({length:6},(_,j)=>'$'+(base+j+1)).join(',')+')';
+        });
+        await query('INSERT INTO caleb_message_images(id,message_id,mime_type,data,thumb,position) VALUES '+slots.join(','),values);
     }
-
-    const storedDocs = [];
-
-    if (role === "user" && Array.isArray(extra.documents)) {
-        for (let index = 0; index < extra.documents.length; index += 1) {
-            const doc = extra.documents[index];
-            const docId = randomUUID();
-
-            await query(
-                `INSERT INTO caleb_message_documents
-                    (id, message_id, name, kind, mime_type, size, data, content, truncated, position)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
-                [
-                    docId,
-                    row.id,
-                    doc.name,
-                    doc.extension,
-                    doc.mimeType,
-                    doc.size,
-                    doc.data ? Buffer.from(doc.data, "base64") : null,
-                    doc.text,
-                    Boolean(doc.truncated),
-                    index
-                ]
-            );
-
-            storedDocs.push({
-                id: docId,
-                name: doc.name,
-                kind: doc.extension,
-                size: doc.size,
-                truncated: Boolean(doc.truncated)
-            });
-        }
+    const storedDocs=[];
+    if(role==='user'&&extra.documents?.length){
+        const values=[];
+        const slots=extra.documents.map((doc,index)=>{
+            const id=randomUUID();storedDocs.push({id,name:doc.name,kind:doc.extension,size:doc.size,truncated:Boolean(doc.truncated)});
+            const base=values.length;values.push(id,row.id,doc.name,doc.extension,doc.mimeType,doc.size,doc.data?Buffer.from(doc.data,'base64'):null,doc.text,Boolean(doc.truncated),index);
+            return '('+Array.from({length:10},(_,j)=>'$'+(base+j+1)).join(',')+')';
+        });
+        await query('INSERT INTO caleb_message_documents(id,message_id,name,kind,mime_type,size,data,content,truncated,position) VALUES '+slots.join(','),values);
     }
 
     return toMessage(row, stored, storedDocs);
+    });
 };
 
-const prepareRegeneration = async (ownerId, conversationId) => {
-    if (!isUuid(conversationId)) {
-        return null;
-    }
-
-    const owned = await query(
-        `SELECT id FROM caleb_conversations WHERE id = $1 AND owner_id = $2`,
-        [conversationId, ownerId]
-    );
-
-    if (owned.rows.length === 0) {
-        return null;
-    }
-
-    await query(
-        `DELETE FROM caleb_messages
-         WHERE conversation_id = $1
-           AND seq > COALESCE(
-               (SELECT MAX(seq) FROM caleb_messages
-                WHERE conversation_id = $1 AND role = 'user'),
-               0
-           )`,
-        [conversationId]
-    );
-
-    const last = await query(
-        `SELECT id, role, text FROM caleb_messages
-         WHERE conversation_id = $1
-         ORDER BY seq DESC
-         LIMIT 1`,
-        [conversationId]
-    );
-
-    if (last.rows.length === 0 || last.rows[0].role !== "user") {
-        return null;
-    }
-
-    await query(
-        `UPDATE caleb_conversations SET updated_at = now() WHERE id = $1`,
-        [conversationId]
-    );
-
-    const images = await loadFullImages([last.rows[0].id]);
-    const documents = await loadFullDocuments([last.rows[0].id]);
-
-    return {
-        text: last.rows[0].text,
-        images: images.get(last.rows[0].id) || [],
-        documents: documents.get(last.rows[0].id) || []
-    };
+// Latest-turn editing/regeneration: lock the owned conversation, preserve attachments.
+const prepareRegeneration = async (ownerId, conversationId, edit = null) => {
+ if (!isUuid(conversationId)) return null;
+ const last=await transaction(async c=>{
+  const owned=await c.query('SELECT id FROM caleb_conversations WHERE id=$1 AND owner_id=$2 FOR UPDATE',[conversationId,ownerId]);if(!owned.rowCount)return null;
+  const r=await c.query("SELECT id,seq,text FROM caleb_messages WHERE conversation_id=$1 AND role='user' ORDER BY seq DESC LIMIT 1",[conversationId]);if(!r.rowCount)return null;
+  const row=r.rows[0];if(edit&&row.id!==edit.id)return null;
+  // Preserve the previous reply until the replacement is ready. The controller finalizes atomically.
+  return {id:row.id,seq:row.seq,text:edit?edit.text:row.text};
+ });if(!last)return null;
+ const [images,documents]=await Promise.all([loadFullImages([last.id]),loadFullDocuments([last.id])]);return {...last,images:images.get(last.id)||[],documents:documents.get(last.id)||[]};
 };
+const finishRegeneration=async(ownerId,conversationId,prepared,reply,sources)=>transaction(async c=>{
+ const owned=await c.query('SELECT id FROM caleb_conversations WHERE id=$1 AND owner_id=$2 FOR UPDATE',[conversationId,ownerId]);if(!owned.rowCount)return null;
+ const latest=await c.query("SELECT id FROM caleb_messages WHERE conversation_id=$1 AND role='user' ORDER BY seq DESC LIMIT 1",[conversationId]);if(latest.rows[0]?.id!==prepared.id)return null;
+ await c.query('UPDATE caleb_messages SET text=$2 WHERE id=$1',[prepared.id,prepared.text]);
+ await c.query('DELETE FROM caleb_messages WHERE conversation_id=$1 AND seq>$2',[conversationId,prepared.seq]);
+ const r=await c.query("INSERT INTO caleb_messages(id,conversation_id,role,text,sources) VALUES($1,$2,'ai',$3,$4::jsonb) RETURNING id,role,text,feedback,sources,stopped,created_at",[randomUUID(),conversationId,reply,JSON.stringify(sources||[])]);
+ await c.query('UPDATE caleb_conversations SET updated_at=now() WHERE id=$1',[conversationId]);return toMessage(r.rows[0]);
+});
 
 const setFeedback = async (ownerId, conversationId, messageId, rating) => {
     if (!isUuid(conversationId) || !isUuid(messageId)) {
@@ -560,6 +483,8 @@ module.exports = {
     listConversations,
     createConversation,
     getConversation,
+    getConversationMeta,
+    finishRegeneration,
     getHistory,
     renameConversation,
     deleteConversation,

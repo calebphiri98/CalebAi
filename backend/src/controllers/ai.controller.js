@@ -95,7 +95,9 @@ const streamChat = async (req, res) => {
     try {
         const ownerId = req.ownerId;
         const text = String(req.body.message || "").trim();
-        const regenerate = Boolean(req.body.regenerate);
+        const edit = req.body.editMessageId ? {id:req.body.editMessageId,text} : null;
+        const regenerate = Boolean(req.body.regenerate || edit);
+        if(edit && (!text || typeof edit.id!=='string'))return res.status(400).json({success:false,message:'Enter the edited message.'});
         const requestedId = req.body.conversationId || null;
         const images = regenerate ? [] : cleanImages(req.body.images);
 
@@ -120,7 +122,7 @@ const streamChat = async (req, res) => {
         const documents = cleanedDocuments.documents;
 
         let conversation = requestedId
-            ? await memory.getConversation(ownerId, requestedId)
+            ? await memory.getConversationMeta(ownerId, requestedId)
             : null;
 
         if (requestedId && !conversation) {
@@ -151,27 +153,30 @@ const streamChat = async (req, res) => {
             });
         }
 
+        let prompt = text;
+        let promptImages = images;
+        let promptDocuments = documents;
+        let userMessage = null;
+        let prepared = null;
+
+        if (regenerate) {
+            prepared = await memory.prepareRegeneration(ownerId, conversation.id, edit);
+
+            if (!prepared) {
+                return res.status(400).json({
+                    success: false,
+                    message: "Only the latest user message can be edited or regenerated."
+                });
+            }
+
+        }
         let remaining = null;
         if (!req.user) {
             const used = await consumeGuest(req.guestId);
             if (used === null) return res.status(403).json({success:false,code:'LOGIN_REQUIRED',message:`You have used your ${GUEST_LIMIT} free messages. Sign in or return after your 24-hour allowance refreshes.`});
             remaining = GUEST_LIMIT-used;
         }
-        let prompt = text;
-        let promptImages = images;
-        let promptDocuments = documents;
-        let userMessage = null;
-
         if (regenerate) {
-            const prepared = await memory.prepareRegeneration(ownerId, conversation.id);
-
-            if (!prepared) {
-                return res.status(400).json({
-                    success: false,
-                    message: "Nothing to regenerate"
-                });
-            }
-
             prompt = prepared.text;
             promptImages = prepared.images;
             promptDocuments = prepared.documents;
@@ -189,15 +194,17 @@ const streamChat = async (req, res) => {
             );
         }
 
+        if (!regenerate && !userMessage) return res.status(409).json({success:false,message:"Chat is no longer available."});
         const conversationId = conversation.id;
         const needsTitle = !regenerate && conversation.title === memory.DEFAULT_TITLE;
 
-        const history = await memory.getHistory(ownerId, conversationId, HISTORY_LIMIT, {
+        const [history, factRows] = await Promise.all([memory.getHistory(ownerId, conversationId, HISTORY_LIMIT, {
             imageCap: Math.max(0, MAX_IMAGES - promptImages.length),
-            documentCap: Math.max(0, 2 - promptDocuments.length)
-        });
+            documentCap: Math.max(0, 2 - promptDocuments.length),
+            beforeSeq: prepared?.seq ?? null
+        }),memory.getFacts(ownerId)]);
 
-        const facts = (await memory.getFacts(ownerId)).map((fact) => fact.text);
+        const facts = factRows.map((fact) => fact.text);
 
         res.writeHead(200, {
             "Content-Type": "text/event-stream; charset=utf-8",
@@ -209,6 +216,7 @@ const streamChat = async (req, res) => {
         res.flushHeaders();
 
         const controller = new AbortController();
+        if (res.destroyed) controller.abort();
 
         res.on("close", () => {
             if (!res.writableFinished) {
@@ -267,9 +275,9 @@ const streamChat = async (req, res) => {
         const stopped = controller.signal.aborted;
         let aiMessage = null;
 
-        if (reply.trim()) {
+        if (reply.trim() && (!regenerate || (!failed && !stopped))) {
             try {
-                aiMessage = await memory.addMessage(
+                aiMessage = regenerate ? await memory.finishRegeneration(ownerId, conversationId, prepared, reply, sources) : await memory.addMessage(
                     ownerId,
                     conversationId,
                     "ai",
@@ -281,7 +289,7 @@ const streamChat = async (req, res) => {
             }
         }
 
-        sendEvent(res, { type: "done", message: aiMessage });
+        sendEvent(res, { type: "done", message: aiMessage, replacementFailed: regenerate && !aiMessage });
         res.end();
 
         if (needsTitle) {

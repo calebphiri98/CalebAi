@@ -282,12 +282,13 @@ const buildConfig = (model, systemInstruction, abortSignal, withTools, heavy) =>
 
 const openStream = async ({ contents, systemInstruction, signal, withTools, hasAttachments = false }) => {
     const heavy = hasAttachments || contents.some(turn => turn.parts.some(p => p.inlineData || p.fileData || (p.text || '').length > 20000));
-    const timeout = heavy ? ATTACHMENT_TIMEOUT_MS : Math.max(FIRST_TOKEN_TIMEOUT_MS, 30000);
+    const timeout = heavy ? ATTACHMENT_TIMEOUT_MS : Math.max(8000,Math.min(FIRST_TOKEN_TIMEOUT_MS,120000));
 
     let lastError = null;
 
     for (const model of pickModels(heavy)) {
-        for (let attempt = 1; attempt <= BUSY_ATTEMPTS; attempt += 1) {
+        const attempts=heavy?BUSY_ATTEMPTS:1;
+        for (let attempt = 1; attempt <= attempts; attempt += 1) {
             if (signal && signal.aborted) {
                 throw new Error("Request aborted");
             }
@@ -367,10 +368,10 @@ const openStream = async ({ contents, systemInstruction, signal, withTools, hasA
                 }
 
                 console.log(
-                    `Model ${model} failed with ${error.status || "a network error"} (attempt ${attempt} of ${BUSY_ATTEMPTS})`
+                    `Model ${model} failed with ${error.status || "a network error"} (attempt ${attempt} of ${attempts})`
                 );
 
-                if (attempt === BUSY_ATTEMPTS) {
+                if (attempt === attempts) {
                     coolDown(key, COOLDOWN_MS.busy);
                 } else {
                     await sleep(700 * attempt);
