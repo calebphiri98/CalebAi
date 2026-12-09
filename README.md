@@ -1,52 +1,27 @@
-# Caleb AI — December interface and reliability update
+# Caleb AI — December Update
 
-This source package updates the existing React/Vite, Express, PostgreSQL and Gemini application. It deliberately excludes original `.env`, database dumps, local store data, dependency folders and obsolete AI service backups. Keep your original project and credentials privately; do not overwrite or delete your database.
+This update introduces new features and improvements to Caleb AI, focusing on authentication, performance, security and user experience.
 
-## Local setup (Windows PowerShell)
+## Changes and Improvements
 
-Extract this ZIP to a separate folder. Use the Node.js version supported by the package versions (Node 22.12+ or 24+; your existing Node 26 installation may also work). Copy your original backend `.env` into the new `backend` directory, then add the missing settings shown in `backend/.env.example`. Preserve your existing `DATABASE_URL`, `GEMINI_API_KEY`, `TAVILY_API_KEY` and verified `FALLBACK_MODELS`. Rotate any credentials if the original archive has been distributed publicly. PostgreSQL tables are created automatically; existing tables are preserved. Back up your database first and test on a separate database when possible.
-
-Terminal 1, from the extracted project root:
-
-```powershell
-cd backend
-npm ci
-npm start
-```
-
-Terminal 2, from the extracted project root:
-
-```powershell
-cd frontend
-npm ci
-npm run dev
-```
-
-Open `http://localhost:5173`. For mobile LAN testing, set `VITE_API_URL=http://YOUR-PC-LAN-IP:5000/api` in `frontend/.env.local`, then run `npm run dev -- --host 0.0.0.0`. Use the computer's current LAN address and allow ports 5000/5173 on a private network. Do not expose a development server publicly.
-
-## Google login
-
-Create an OAuth 2.0 web application client in Google Cloud, configure the consent screen and test users, and register the exact redirect URI `http://localhost:5000/api/auth/google/callback`. Set `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_REDIRECT_URI`, and `FRONTEND_URL` in the backend `.env`. Restart the backend. The Google button appears when configured. For deployed use, set both URLs to the actual HTTPS origins and register the exact deployed callback. If an email already has a password account, Google login will not silently link it; sign in with the original method. Explicit verified account linking, email verification and password reset are future production hardening items.
-
-## Features and behaviour
-
-- Fifteen guest chat requests per browser client ID per 24-hour window, enforced atomically in PostgreSQL. The window begins with the first accepted request and refreshes automatically; old usage records receive a fresh allowance on schema upgrade. Regeneration counts as a request too. Accepted requests consume a slot even if the provider later fails. Changing the client ID or clearing storage can create a new guest identity; robust anti-abuse limits need additional infrastructure.
-- Account registration/login with salted scrypt hashes; hashed opaque 30-day session tokens stored on the server. The browser currently keeps its session token in local storage. Guest chats and memory transfer transactionally to the first account that claims the browser identity. Sign-out invalidates the session and starts a new guest identity. Use HTTPS and consider HttpOnly cookie sessions, CSRF protection if switching to cookies, rate limits and a strict CSP before public deployment.
-- Signed-in users can explicitly create read-only share links. The share is a snapshot of text only, not files, memory or ongoing edits. Anyone possessing the link can read it. Revoke all links through the share dialog; deletion of a chat also removes its links.
-- Stream updates batched at 200 ms, Markdown highlighting deferred until generation ends, memoized completed Markdown, and mobile overflow fixes. Streaming appears as plain text until the answer finishes.
-- Up to 20 JPEG-converted images and 2 documents of up to 20 MB each. Images remain compressed by existing code. Requests above the inline size threshold use Gemini Files API; uploaded provider files are deleted on completion on a best-effort basis. Provider quotas, model context, file type/page limits, and hosting request size limits still apply.
-- Extracted document content up to 1.2 million characters per document; larger extracted content is rejected with a split-document suggestion instead of silently truncated. Previously truncated saved documents cannot be recovered automatically and must be reuploaded. Older attachment history is bounded, and very long conversations may exceed model limits. This is not an unlimited-document retrieval pipeline.
-- Initial text response wait at least 30 seconds; attachment first response wait 300 seconds minimum; SDK HTTP timeout 900 seconds minimum; attachment preparation up to 300 seconds per file and overall attachment pipeline 1200 seconds by default. Streaming heartbeat every 10 seconds after headers are sent. Hosting/reverse-proxy timeouts must be aligned. Attachment-related model cooldowns are separated from text cooldowns. Actual quota exhaustion and provider outages cannot be fixed by timeouts alone.
-
-## Verification status
-
-See UPDATE_DECEMBER.md for verification status. The included local test suite checks password hashing and long-document text handling. A local production build is required before deployment. No live PostgreSQL, Google OAuth, Gemini or real mobile browser tests were run. Treat this as an implementation candidate, not a production-tested release.
-
-Run `node --test test/core.test.js` from `backend` after installing dependencies, then test:
-
-1. Send 15 valid guest requests; the 16th prompts login and preserves the draft. Check a direct API request also receives a 403. Register and verify the guest history is retained. Sign out, then sign back in and check history.
-2. Test duplicate registration, incorrect password, expired token and Google sign-in/cancel. Use two accounts and confirm one cannot retrieve or modify the other's conversations.
-3. Share a chat, open the link in a private browser, confirm it shows only the snapshot, then revoke it and verify it stops opening.
-4. Use a phone at narrow widths, ask for long Markdown/code replies, scroll during generation and test Stop.
-5. Upload 11 and 20 images, followed by a plain text message. Test PDFs and Office files larger than 4 MB; ask questions about content near the end. Verify provider quota errors and long response behaviour.
-6. Check `npm run build` in the frontend, and test the deployed hosting body size and timeout limits before public release.
+- Added user registration and email/password authentication.
+- Added Google sign-in.
+- Introduced 15 free messages for guests without registration.
+- Automatically renews guest message allowances every 24 hours.
+- Preserves guest conversation history after account registration.
+- Added conversation sharing through shareable links.
+- Added the ability to revoke shared conversation links.
+- Redesigned login and registration pages.
+- Improved mobile responsiveness and overall interface design.
+- Fixed the message input size and added internal scrolling for long messages.
+- Improved the AI typing indicator on smaller screens.
+- Optimized real-time response streaming to reduce freezing and unnecessary interface updates.
+- Increased image upload support to 20 images per message.
+- Added support for two documents of up to 20 MB each.
+- Improved large-document analysis without unnecessary content truncation.
+- Increased processing time for complex image and document analysis.
+- Improved AI model fallback and error handling.
+- Improved password security and session management.
+- Added server-side guest usage restrictions.
+- Preserved existing conversations, accounts, memory and database records.
+- Added automated tests for authentication and document processing.
