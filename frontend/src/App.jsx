@@ -4,6 +4,7 @@ const Markdown = lazy(()=>import("./Markdown.jsx"));
 const AdminDashboard=lazy(()=>import("./AdminDashboard.jsx"));
 import AccountSettings from "./AccountSettings.jsx";
 import AuthScreen from "./AuthScreen.jsx";
+import MobileChatActions from "./MobileChatActions.jsx";
 import { request, streamChat, setSession, resetGuest } from "./api.js";
 import {
   CheckIcon,
@@ -25,6 +26,7 @@ import {
 } from "./icons.jsx";
 import "./App.css";
 import "./AdminDashboard.css";
+import "./MobileChat.css";
 
 const SpeechRecognition =
   window.SpeechRecognition || window.webkitSpeechRecognition;
@@ -1142,6 +1144,8 @@ function App() {
               className="ghost-button"
               onClick={() => setSidebarOpen((open) => !open)}
               title="Toggle sidebar"
+              aria-label="Toggle chat history"
+              aria-expanded={sidebarOpen}
             >
               <MenuIcon />
             </button>
@@ -1149,6 +1153,10 @@ function App() {
             <div className="header-title">
               <h1>{activeTitle}</h1>
               <p>Caleb AI</p>
+            </div>
+            <div className="mobile-header-title">
+              <h1>Caleb AI</h1>
+              <p title={activeTitle}>{activeTitle}</p>
             </div>
           </div>
 
@@ -1168,6 +1176,9 @@ function App() {
               {theme === "dark" ? <SunIcon /> : <MoonIcon />}
             </button>
           </div>
+          <MobileChatActions account={account} hasChat={Boolean(activeId)} loading={loading} factsCount={facts.length} theme={theme}
+            onAccount={()=>account?setShowSettings(true):setAuthMode('login')} onShare={shareChat} onMemory={()=>setShowMemory(true)}
+            onTheme={()=>setTheme(current=>current === "dark" ? "light" : "dark")} onAdmin={()=>setShowAdmin(true)} onNewChat={startNewChat}/>
         </header>
         {announcement&&<div className="caleb-announcement" role="status">{announcement}</div>}
 
