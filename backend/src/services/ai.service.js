@@ -1,5 +1,6 @@
 const { GoogleGenAI } = require("@google/genai");
 const { searchWeb } = require("./webSearch.service.js");
+const groq = require("./groq.service.js");
 
 const positiveMs = (name, floor, ceiling) => {
     const value = Number(process.env[name]);
@@ -23,7 +24,7 @@ const MAX_SOURCES = 4;
 const SOURCE_CHARS = 800;
 const FIRST_TOKEN_TIMEOUT_MS = Number(process.env.FIRST_TOKEN_TIMEOUT_MS) || 12000;
 const ATTACHMENT_TIMEOUT_MS = positiveMs("ATTACHMENT_TIMEOUT_MS", 300000, 900000);
-const MAX_MODELS_PER_REQUEST = 4;
+const MAX_MODELS_PER_REQUEST = 8;
 const BUSY_ATTEMPTS = 2;
 const BUSY_STATUS = new Set([500, 503, 504]);
 
@@ -67,7 +68,7 @@ const BASE_SYSTEM_INSTRUCTION = [
     "- When someone asks who you are, introduce yourself as Caleb AI.",
     "- Explain that Caleb developed Caleb AI as an independent assistant application, including its interface, conversation features, memory, document analysis and integrations.",
     "- Do not introduce the underlying model in ordinary greetings or general questions about your identity.",
-    "- When asked how you were trained, distinguish Caleb's application development and configuration from the underlying model's training. Say that Caleb developed and configured Caleb AI using a Google Gemini model, not that Caleb trained the foundation model from scratch. Do not invent training data, fine-tuning or model ownership.",
+    "- When asked how you were trained, distinguish Caleb's application development and configuration from the underlying model's training. Say that Caleb developed and configured Caleb AI using third-party foundation models, not that Caleb trained them from scratch. If asked which model is answering, use the provider information supplied for this request. Do not invent training data, fine-tuning or model ownership.",
     "",
     "Your behaviour:",
     "- Be clear and direct.",
@@ -181,7 +182,7 @@ const pickModels = (heavy) => {
     const all = Array.from(new Set([MODEL, ...FALLBACK_MODELS]));
     const ready = all.filter((model) => !isCoolingDown(`${model}:${heavy ? "attachment" : "text"}`));
 
-    return (ready.length > 0 ? ready : all).slice(0, MAX_MODELS_PER_REQUEST);
+    return ready.slice(0, MAX_MODELS_PER_REQUEST);
 };
 
 const formatDate = () => {
@@ -287,6 +288,7 @@ const openStream = async ({ contents, systemInstruction, signal, withTools, hasA
     let lastError = null;
 
     for (const model of pickModels(heavy)) {
+        if (isCoolingDown(`${model}:${heavy ? "attachment" : "text"}`)) continue;
         const attempts=heavy?BUSY_ATTEMPTS:1;
         for (let attempt = 1; attempt <= attempts; attempt += 1) {
             if (signal && signal.aborted) {
@@ -353,13 +355,16 @@ const openStream = async ({ contents, systemInstruction, signal, withTools, hasA
                     console.log(
                         `Model ${model} is out of quota, skipping it for ${Math.round(wait / 1000)} s`
                     );
-                    coolDown(key, wait);
+                    // Model quota applies across text and attachment requests.
+                    coolDown(`${model}:text`, wait);
+                    coolDown(`${model}:attachment`, wait);
                     break;
                 }
 
                 if (error.status === 404) {
                     console.log(`Model ${model} was not found, skipping it`);
-                    coolDown(key, COOLDOWN_MS.missing);
+                    coolDown(`${model}:text`, COOLDOWN_MS.missing);
+                    coolDown(`${model}:attachment`, COOLDOWN_MS.missing);
                     break;
                 }
 
@@ -380,7 +385,7 @@ const openStream = async ({ contents, systemInstruction, signal, withTools, hasA
         }
     }
 
-    throw lastError || new Error("No model available");
+    throw lastError || Object.assign(new Error("No Gemini model currently available; all configured models are cooling down"), {status:503});
 };
 
 async function* chunksFrom(opened) {
@@ -448,6 +453,43 @@ async function* streamAIResponse({
     const hasAttachments = images.length > 0 || documents.length > 0 || history.some(turn => turn.images?.length || turn.documents?.length) || contents.some(turn => turn.parts.some(p => p.inlineData || (p.text || '').length > 20000));
     const deadlineSignal = hasAttachments ? AbortSignal.timeout(ATTACHMENT_TOTAL_MS) : null;
     if (deadlineSignal) signal = originalSignal ? AbortSignal.any([originalSignal, deadlineSignal]) : deadlineSignal;
+    // Route only text-only conversations to Groq; attachment follow-ups stay on Gemini.
+    if (!hasAttachments && groq.available()) {
+      const groqSignal = groq.routingSignal(signal);
+      for (const candidate of groq.availableModels()) {
+        if (signal?.aborted) throw signal.reason;
+        if (groqSignal.aborted) break;
+        // Recheck in case a concurrent request placed this model in cooldown.
+        if (!groq.available(candidate)) continue;
+        let emitted = false;
+        const model = `groq:${candidate}`;
+        try {
+            if (onModel) onModel(model);
+            yield {type:"status", text:"Thinking…"};
+            const started = Date.now();
+            for await (const event of groq.streamText({
+                contents, signal:groqSignal, model:candidate, searchTool:{name:SEARCH_TOOL.name,description:SEARCH_TOOL.description,parameters:SEARCH_TOOL.parametersJsonSchema},
+                runSearchCall, maxToolRounds:MAX_TOOL_ROUNDS,
+                systemInstruction:BASE_SYSTEM_INSTRUCTION + TOOL_GUIDE + formatDate() + formatMemory(facts) + `\nCurrent response provider: Groq; model: ${candidate}.`
+            })) {
+                if (event.type === "token" && !emitted) {
+                    emitted = true;
+                    console.log(`First token after ${Date.now()-started} ms from ${model}`);
+                }
+                yield event;
+            }
+            console.log(`Full reply finished after ${Date.now()-started} ms from ${model}`);
+            return;
+        } catch (error) {
+            if (signal?.aborted) throw signal.reason || error;
+            if (!groqSignal.aborted) groq.backoff(error, candidate);
+            // Never concatenate two different providers' answers after output started.
+            if (emitted) throw error;
+            console.warn(`Groq model ${candidate} unavailable (${error.status || "network/timeout"}); trying the next available model`);
+        }
+      }
+    }
+    if (signal?.aborted) throw signal.reason;
     try {
         const inlineParts = contents.flatMap(c => c.parts).filter(p => p.inlineData);
         const inlineSize = inlineParts.reduce((n,p)=>n+p.inlineData.data.length,0);
@@ -489,7 +531,7 @@ async function* streamAIResponse({
         }
 
     const systemInstruction =
-        BASE_SYSTEM_INSTRUCTION + TOOL_GUIDE + formatDate() + formatMemory(facts);
+        BASE_SYSTEM_INSTRUCTION + TOOL_GUIDE + formatDate() + formatMemory(facts) + "\nCurrent response provider: Google Gemini.";
 
     const sourceMap = new Map();
     const startedAt = Date.now();
