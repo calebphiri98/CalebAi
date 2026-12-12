@@ -1,20 +1,20 @@
-const net = require("net");
+const net = require('net');
 
-if (typeof net.setDefaultAutoSelectFamilyAttemptTimeout === "function") {
-    net.setDefaultAutoSelectFamilyAttemptTimeout(8000);
+if (typeof net.setDefaultAutoSelectFamilyAttemptTimeout === 'function') {
+  net.setDefaultAutoSelectFamilyAttemptTimeout(8000);
 }
 
-const { Pool } = require("pg");
+const { Pool } = require('pg');
 
 const pool = new Pool({
-    connectionString: process.env.DATABASE_URL,
-    max: 5,
-    idleTimeoutMillis: 30000,
-    connectionTimeoutMillis: 30000
+  connectionString: process.env.DATABASE_URL,
+  max: 5,
+  idleTimeoutMillis: 30000,
+  connectionTimeoutMillis: 30000,
 });
 
-pool.on("error", (error) => {
-    console.error("Database pool error:", error.message);
+pool.on('error', (error) => {
+  console.error('Database pool error:', error.message);
 });
 
 const SCHEMA = `
@@ -120,25 +120,39 @@ CREATE INDEX IF NOT EXISTS caleb_message_documents_message_idx
 let schemaReady = null;
 
 const ensureSchema = () => {
-    if (!schemaReady) {
-        schemaReady = pool.query(SCHEMA).catch((error) => {
-            schemaReady = null;
-            throw error;
-        });
-    }
+  if (!schemaReady) {
+    schemaReady = pool.query(SCHEMA).catch((error) => {
+      schemaReady = null;
+      throw error;
+    });
+  }
 
-    return schemaReady;
+  return schemaReady;
 };
 
 const query = async (text, params) => {
-    if (!process.env.DATABASE_URL) {
-        throw new Error("DATABASE_URL is missing");
-    }
+  if (!process.env.DATABASE_URL) {
+    throw new Error('DATABASE_URL is missing');
+  }
 
-    await ensureSchema();
+  await ensureSchema();
 
-    return pool.query(text, params);
+  return pool.query(text, params);
 };
 
-const transaction=async handler=>{await ensureSchema();const client=await pool.connect();try{await client.query('BEGIN');const result=await handler(client);await client.query('COMMIT');return result;}catch(e){await client.query('ROLLBACK');throw e;}finally{client.release();}};
-module.exports = { query,transaction };
+const transaction = async (handler) => {
+  await ensureSchema();
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const result = await handler(client);
+    await client.query('COMMIT');
+    return result;
+  } catch (e) {
+    await client.query('ROLLBACK');
+    throw e;
+  } finally {
+    client.release();
+  }
+};
+module.exports = { query, transaction };
