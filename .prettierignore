@@ -1,0 +1,16 @@
+**/node_modules/
+**/dist/
+**/build/
+**/coverage/
+**/.git/
+**/.env
+**/.env.*
+**/data/
+**/package-lock.json
+**/*.backup.js
+**/*.before-timeout.js
+**/db-test.js
+**/*.min.js
+**/*.min.css
+**/*.svg
+**/*.sql
